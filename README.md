@@ -275,6 +275,10 @@ agent_bridge/
 | `AGENTBRIDGE_STATE_DIR` | Platform default | State directory for pid, status, logs (macOS: `~/Library/Application Support/agentbridge/`, Linux: `$XDG_STATE_HOME/agentbridge/`) |
 | `AGENTBRIDGE_MODE` | `push` | Message delivery mode (`push` for channels, `pull` for API key mode) |
 | `AGENTBRIDGE_DAEMON_ENTRY` | Auto-resolved | Override daemon entry point. Defaults to `./daemon.ts` in source, `./daemon.js` in the plugin bundle, and `../plugins/agentbridge/server/daemon.js` from the bundled CLI. |
+| `AGENTBRIDGE_FILTER_MODE` | `filtered` | Codex -> Claude message filtering. `filtered` forwards `[IMPORTANT]` immediately and buffers `[STATUS]` updates until the turn completes; `full` disables filtering entirely and forwards every Codex message (pure pipe). |
+| `AGENTBRIDGE_DIAGNOSTICS_CAPACITY` | `500` | Size of the in-memory event ring buffer behind the diagnostics dashboard. |
+
+Filtering is intentionally kept as a transport-level noise guard, not orchestration policy: it never rewrites or reorders content, only delays `[STATUS]` chatter. Set `AGENTBRIDGE_FILTER_MODE=full` when you want a pure pipe.
 
 ### State Directory
 
