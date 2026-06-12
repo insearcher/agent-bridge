@@ -37,7 +37,7 @@ This creates self-contained bundles at:
 
 ## Notes
 
-- The plugin frontend launches the sibling daemon bundle via `AGENTBRIDGE_DAEMON_ENTRY=./daemon.js`.
+- The plugin frontend launches the sibling daemon bundle by default. `AGENTBRIDGE_DAEMON_ENTRY` is only needed for explicit overrides.
 - Claude delivery supports both push notifications and pull-mode polling via `get_messages`, depending on the runtime mode.
 - The SessionStart hook is informational only. It never starts or stops the daemon.
 - The command at `/agentbridge:init` edits project-local `.agentbridge/` files only; plugin installation and marketplace registration remain terminal-side tasks (`agentbridge init` / `agentbridge dev`).

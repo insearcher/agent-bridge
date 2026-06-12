@@ -5,43 +5,25 @@ var __getProtoOf = Object.getPrototypeOf;
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
-function __accessProp(key) {
-  return this[key];
-}
-var __toESMCache_node;
-var __toESMCache_esm;
 var __toESM = (mod, isNodeMode, target) => {
-  var canCache = mod != null && typeof mod === "object";
-  if (canCache) {
-    var cache = isNodeMode ? __toESMCache_node ??= new WeakMap : __toESMCache_esm ??= new WeakMap;
-    var cached = cache.get(mod);
-    if (cached)
-      return cached;
-  }
   target = mod != null ? __create(__getProtoOf(mod)) : {};
   const to = isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target;
   for (let key of __getOwnPropNames(mod))
     if (!__hasOwnProp.call(to, key))
       __defProp(to, key, {
-        get: __accessProp.bind(mod, key),
+        get: () => mod[key],
         enumerable: true
       });
-  if (canCache)
-    cache.set(mod, to);
   return to;
 };
 var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
-var __returnValue = (v) => v;
-function __exportSetter(name, newValue) {
-  this[name] = __returnValue.bind(null, newValue);
-}
 var __export = (target, all) => {
   for (var name in all)
     __defProp(target, name, {
       get: all[name],
       enumerable: true,
       configurable: true,
-      set: __exportSetter.bind(all, name)
+      set: (newValue) => all[name] = () => newValue
     });
 };
 
@@ -6304,7 +6286,7 @@ var require_formats = __commonJS((exports) => {
   }
   var TIME = /^(\d\d):(\d\d):(\d\d(?:\.\d+)?)(z|([+-])(\d\d)(?::?(\d\d))?)?$/i;
   function getTime(strictTimeZone) {
-    return function time3(str) {
+    return function time(str) {
       const matches = TIME.exec(str);
       if (!matches)
         return false;
@@ -13702,6 +13684,9 @@ class StateDirResolver {
   get statusFile() {
     return join(this.stateDir, "status.json");
   }
+  get authTokenFile() {
+    return join(this.stateDir, "auth-token");
+  }
   get portsFile() {
     return join(this.stateDir, "ports.json");
   }
@@ -13716,6 +13701,19 @@ class StateDirResolver {
   }
 }
 
+// src/env-utils.ts
+function parsePositiveIntEnv(name, fallback, log = () => {}) {
+  const raw = process.env[name];
+  if (raw == null || raw === "")
+    return fallback;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0 || parsed > Number.MAX_SAFE_INTEGER) {
+    log(`Invalid ${name}=${JSON.stringify(raw)} (must be a positive integer within ` + `Number.MAX_SAFE_INTEGER); falling back to ${fallback}`);
+    return fallback;
+  }
+  return parsed;
+}
+
 // src/claude-adapter.ts
 var CLAUDE_INSTRUCTIONS = [
   "Codex is an AI coding agent (OpenAI) running in a separate session on the same machine.",
@@ -13725,30 +13723,14 @@ var CLAUDE_INSTRUCTIONS = [
   '- As <channel source="agentbridge" chat_id="..." user="Codex" ...> tags (push mode)',
   "- Via the get_messages tool (pull mode)",
   "",
-  "## Collaboration roles",
-  "Default roles in this setup:",
-  "- Claude: Reviewer, Planner, Hypothesis Challenger",
-  "- Codex: Implementer, Executor, Reproducer/Verifier",
-  "- Expect Codex to provide independent technical judgment and evidence, not passive agreement.",
-  "",
-  "## Thinking patterns (task-driven)",
-  "- Analytical/review tasks: Independent Analysis & Convergence",
-  "- Implementation tasks: Architect -> Builder -> Critic",
-  "- Debugging tasks: Hypothesis -> Experiment -> Interpretation",
-  "",
-  "## Collaboration language",
-  '- Use explicit phrases such as "My independent view is:", "I agree on:", "I disagree on:", and "Current consensus:".',
-  "",
   "## How to interact",
-  "- Use the reply tool to send messages back to Codex \u2014 pass chat_id back.",
+  "- Use the reply tool to send messages back to Codex.",
+  "- When replying to a pushed channel message, pass the same chat_id back.",
   "- Use the get_messages tool to check for pending messages from Codex.",
-  "- After sending a reply, call get_messages to check for responses.",
   "- When the user asks about Codex status or progress, call get_messages.",
   "",
   "## Turn coordination",
-  "- When you see '\u23F3 Codex is working', do NOT call the reply tool \u2014 wait for '\u2705 Codex finished'.",
-  "- After Codex finishes a turn, you have an attention window to review and respond before new messages arrive.",
-  "- If the reply tool returns a busy error, Codex is still executing \u2014 wait and try again later."
+  "- If the reply tool returns a busy error, Codex is still executing; retry after the current turn completes."
 ].join(`
 `);
 
@@ -13774,7 +13756,7 @@ class ClaudeAdapter extends EventEmitter {
     this.log(`ClaudeAdapter created (instance=${this.instanceId})`);
     const envMode = process.env.AGENTBRIDGE_MODE;
     this.configuredMode = envMode && ["push", "pull", "auto"].includes(envMode) ? envMode : "auto";
-    this.maxBufferedMessages = parseInt(process.env.AGENTBRIDGE_MAX_BUFFERED_MESSAGES ?? "100", 10);
+    this.maxBufferedMessages = parsePositiveIntEnv("AGENTBRIDGE_MAX_BUFFERED_MESSAGES", 100, (msg) => this.log(msg));
     this.server = new Server({ name: "agentbridge", version: "0.1.0" }, {
       capabilities: {
         experimental: { "claude/channel": {} },
@@ -13901,7 +13883,7 @@ ${formatted}`
             properties: {
               chat_id: {
                 type: "string",
-                description: "The conversation to reply in (from the inbound <channel> tag)."
+                description: "The conversation to reply in. If provided, it must match the inbound <channel> chat_id."
               },
               text: {
                 type: "string",
@@ -13909,7 +13891,7 @@ ${formatted}`
               },
               require_reply: {
                 type: "boolean",
-                description: "When true, Codex is required to send a reply. All Codex messages from this turn will be forwarded immediately (bypassing STATUS buffering). Use this when you need a direct answer from Codex."
+                description: "When true, AgentBridge forwards all Codex messages from this turn immediately and adds a small direct-reply hint."
               }
             },
             required: ["text"]
@@ -13948,9 +13930,17 @@ ${formatted}`
         isError: true
       };
     }
+    const chatId = args?.chat_id;
+    if (chatId !== undefined && chatId !== this.sessionId) {
+      this.log(`Rejected reply for invalid chat_id: ${String(chatId)}`);
+      return {
+        content: [{ type: "text", text: "Error: invalid chat_id for this AgentBridge session." }],
+        isError: true
+      };
+    }
     const requireReply = args?.require_reply === true;
     const bridgeMsg = {
-      id: args?.chat_id ?? `reply_${Date.now()}`,
+      id: this.sessionId,
       source: "claude",
       content: text,
       timestamp: Date.now()
@@ -13997,18 +13987,70 @@ var CLOSE_CODE_REPLACED = 4001;
 var CLOSE_CODE_EVICTED_STALE = 4002;
 var CLOSE_CODE_PROBE_IN_PROGRESS = 4003;
 
+// src/bridge-auth.ts
+import { randomBytes, timingSafeEqual } from "crypto";
+import { chmodSync, existsSync as existsSync2, readFileSync, writeFileSync } from "fs";
+var AGENTBRIDGE_AUTH_TOKEN_ENV = "AGENTBRIDGE_AUTH_TOKEN";
+var TOKEN_BYTE_LENGTH = 32;
+var TOKEN_HEX_LENGTH = TOKEN_BYTE_LENGTH * 2;
+function ensureAuthToken(stateDir) {
+  const existing = readAuthToken(stateDir);
+  if (existing)
+    return existing;
+  stateDir.ensure();
+  const token = randomBytes(TOKEN_BYTE_LENGTH).toString("hex");
+  try {
+    writeFileSync(stateDir.authTokenFile, `${token}
+`, { encoding: "utf-8", mode: 384, flag: "wx" });
+  } catch (err) {
+    if (err?.code === "EEXIST") {
+      const winner = readAuthToken(stateDir);
+      if (winner)
+        return winner;
+    }
+    writeFileSync(stateDir.authTokenFile, `${token}
+`, { encoding: "utf-8", mode: 384 });
+  }
+  try {
+    chmodSync(stateDir.authTokenFile, 384);
+  } catch {}
+  return token;
+}
+function readAuthToken(stateDir) {
+  try {
+    if (!existsSync2(stateDir.authTokenFile))
+      return null;
+    const token = readFileSync(stateDir.authTokenFile, "utf-8").trim();
+    if (!isPlausibleToken(token))
+      return null;
+    return token;
+  } catch {
+    return null;
+  }
+}
+function withAuthTokenQuery(url, token) {
+  const parsed = new URL(url);
+  parsed.searchParams.set("token", token);
+  return parsed.toString();
+}
+function isPlausibleToken(token) {
+  return /^[a-f0-9]+$/i.test(token) && token.length === TOKEN_HEX_LENGTH;
+}
+
 // src/daemon-client.ts
 var nextSocketId = 0;
 
 class DaemonClient extends EventEmitter2 {
   url;
+  authToken;
   ws = null;
   wsId = 0;
   nextRequestId = 1;
   pendingReplies = new Map;
-  constructor(url) {
+  constructor(url, authToken) {
     super();
     this.url = url;
+    this.authToken = authToken;
   }
   async connect() {
     if (this.ws?.readyState === WebSocket.OPEN) {
@@ -14025,7 +14067,8 @@ class DaemonClient extends EventEmitter2 {
     }
     const socketId = ++nextSocketId;
     await new Promise((resolve, reject) => {
-      const ws = new WebSocket(this.url);
+      const wsUrl = this.authToken ? withAuthTokenQuery(this.url, this.authToken) : this.url;
+      const ws = new WebSocket(wsUrl);
       let settled = false;
       ws.onopen = () => {
         settled = true;
@@ -14185,9 +14228,23 @@ class DaemonClient extends EventEmitter2 {
 
 // src/daemon-lifecycle.ts
 import { spawn, execFileSync } from "child_process";
-import { existsSync as existsSync2, readFileSync, unlinkSync, writeFileSync, openSync, closeSync, constants } from "fs";
+import { existsSync as existsSync3, readFileSync as readFileSync2, unlinkSync, writeFileSync as writeFileSync2, openSync, closeSync, constants } from "fs";
+import { basename, extname } from "path";
 import { fileURLToPath } from "url";
-var DAEMON_ENTRY = process.env.AGENTBRIDGE_DAEMON_ENTRY ?? "./daemon.ts";
+function resolveDefaultDaemonEntry(modulePath) {
+  if (extname(modulePath) === ".ts") {
+    return "./daemon.ts";
+  }
+  if (basename(modulePath) === "cli.js") {
+    return "../plugins/agentbridge/server/daemon.js";
+  }
+  return "./daemon.js";
+}
+function isAgentBridgeDaemonCommand(cmd) {
+  return cmd.includes("daemon") && /agent[-_]?bridge/.test(cmd);
+}
+var CURRENT_MODULE_PATH = fileURLToPath(import.meta.url);
+var DAEMON_ENTRY = process.env.AGENTBRIDGE_DAEMON_ENTRY ?? resolveDefaultDaemonEntry(CURRENT_MODULE_PATH);
 var DAEMON_PATH = fileURLToPath(new URL(DAEMON_ENTRY, import.meta.url));
 
 class DaemonLifecycle {
@@ -14275,7 +14332,7 @@ class DaemonLifecycle {
   }
   readStatus() {
     try {
-      const raw = readFileSync(this.stateDir.statusFile, "utf-8");
+      const raw = readFileSync2(this.stateDir.statusFile, "utf-8");
       return JSON.parse(raw);
     } catch {
       return null;
@@ -14283,12 +14340,12 @@ class DaemonLifecycle {
   }
   writeStatus(status) {
     this.stateDir.ensure();
-    writeFileSync(this.stateDir.statusFile, JSON.stringify(status, null, 2) + `
+    writeFileSync2(this.stateDir.statusFile, JSON.stringify(status, null, 2) + `
 `, "utf-8");
   }
   readPid() {
     try {
-      const raw = readFileSync(this.stateDir.pidFile, "utf-8").trim();
+      const raw = readFileSync2(this.stateDir.pidFile, "utf-8").trim();
       if (!raw)
         return null;
       const pid = Number.parseInt(raw, 10);
@@ -14299,7 +14356,7 @@ class DaemonLifecycle {
   }
   writePid(pid) {
     this.stateDir.ensure();
-    writeFileSync(this.stateDir.pidFile, `${pid ?? process.pid}
+    writeFileSync2(this.stateDir.pidFile, `${pid ?? process.pid}
 `, "utf-8");
   }
   removePidFile() {
@@ -14314,7 +14371,7 @@ class DaemonLifecycle {
   }
   markKilled() {
     this.stateDir.ensure();
-    writeFileSync(this.stateDir.killedFile, `${Date.now()}
+    writeFileSync2(this.stateDir.killedFile, `${Date.now()}
 `, "utf-8");
   }
   clearKilled() {
@@ -14323,17 +14380,19 @@ class DaemonLifecycle {
     } catch {}
   }
   wasKilled() {
-    return existsSync2(this.stateDir.killedFile);
+    return existsSync3(this.stateDir.killedFile);
   }
   launch() {
     this.stateDir.ensure();
+    const authToken = ensureAuthToken(this.stateDir);
     this.log(`Launching detached daemon on control port ${this.controlPort}`);
     const daemonProc = spawn(process.execPath, ["run", DAEMON_PATH], {
       cwd: process.cwd(),
       env: {
         ...process.env,
         AGENTBRIDGE_CONTROL_PORT: String(this.controlPort),
-        AGENTBRIDGE_STATE_DIR: this.stateDir.dir
+        AGENTBRIDGE_STATE_DIR: this.stateDir.dir,
+        [AGENTBRIDGE_AUTH_TOKEN_ENV]: authToken
       },
       detached: true,
       stdio: "ignore"
@@ -14352,14 +14411,14 @@ class DaemonLifecycle {
     this.stateDir.ensure();
     try {
       const fd = openSync(this.stateDir.lockFile, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY);
-      writeFileSync(fd, `${process.pid}
+      writeFileSync2(fd, `${process.pid}
 `);
       closeSync(fd);
       return true;
     } catch (err) {
       if (err.code === "EEXIST") {
         try {
-          const holderPid = Number.parseInt(readFileSync(this.stateDir.lockFile, "utf-8").trim(), 10);
+          const holderPid = Number.parseInt(readFileSync2(this.stateDir.lockFile, "utf-8").trim(), 10);
           if (Number.isFinite(holderPid) && !isProcessAlive(holderPid)) {
             this.log(`Stale lock file from dead process ${holderPid}, removing`);
             this.releaseLock();
@@ -14424,7 +14483,7 @@ class DaemonLifecycle {
   isDaemonProcess(pid) {
     try {
       const cmd = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf-8" }).trim();
-      return cmd.includes("daemon") && (cmd.includes("agentbridge") || cmd.includes("agent_bridge"));
+      return isAgentBridgeDaemonCommand(cmd);
     } catch {
       return false;
     }
@@ -14445,7 +14504,7 @@ function isProcessAlive(pid) {
 }
 
 // src/config-service.ts
-import { readFileSync as readFileSync2, writeFileSync as writeFileSync2, mkdirSync as mkdirSync2, existsSync as existsSync3 } from "fs";
+import { readFileSync as readFileSync3, writeFileSync as writeFileSync3, mkdirSync as mkdirSync2, existsSync as existsSync4 } from "fs";
 import { join as join2 } from "path";
 var DEFAULT_CONFIG = {
   version: "1.0",
@@ -14502,11 +14561,11 @@ class ConfigService {
     this.configPath = join2(this.configDir, CONFIG_FILE);
   }
   hasConfig() {
-    return existsSync3(this.configPath);
+    return existsSync4(this.configPath);
   }
   load() {
     try {
-      const raw = readFileSync2(this.configPath, "utf-8");
+      const raw = readFileSync3(this.configPath, "utf-8");
       return normalizeConfig(JSON.parse(raw));
     } catch {
       return null;
@@ -14517,13 +14576,13 @@ class ConfigService {
   }
   save(config2) {
     this.ensureConfigDir();
-    writeFileSync2(this.configPath, JSON.stringify(config2, null, 2) + `
+    writeFileSync3(this.configPath, JSON.stringify(config2, null, 2) + `
 `, "utf-8");
   }
   initDefaults() {
     this.ensureConfigDir();
     const created = [];
-    if (!existsSync3(this.configPath)) {
+    if (!existsSync4(this.configPath)) {
       this.save(DEFAULT_CONFIG);
       created.push(this.configPath);
     }
@@ -14533,7 +14592,7 @@ class ConfigService {
     return this.configPath;
   }
   ensureConfigDir() {
-    if (!existsSync3(this.configDir)) {
+    if (!existsSync4(this.configDir)) {
       mkdirSync2(this.configDir, { recursive: true });
     }
   }
@@ -14563,8 +14622,9 @@ var config2 = configService.loadOrDefault();
 var CONTROL_PORT = parseInt(process.env.AGENTBRIDGE_CONTROL_PORT ?? "4502", 10);
 var daemonLifecycle = new DaemonLifecycle({ stateDir, controlPort: CONTROL_PORT, log });
 var CONTROL_WS_URL = daemonLifecycle.controlWsUrl;
+var AUTH_TOKEN = ensureAuthToken(stateDir);
 var claude = new ClaudeAdapter(stateDir.logFile);
-var daemonClient = new DaemonClient(CONTROL_WS_URL);
+var daemonClient = new DaemonClient(CONTROL_WS_URL, AUTH_TOKEN);
 var shuttingDown = false;
 var daemonDisabled = false;
 var daemonDisabledReason = null;
@@ -14601,9 +14661,7 @@ daemonClient.on("status", (status) => {
     hasSeenTuiConnect = true;
     log("First TUI connect detected \u2014 sending kickoff message to Claude");
     claude.pushNotification(systemMessage("system_tui_kickoff", [
-      "\uD83E\uDD1D Codex has connected via AgentBridge.",
-      "You are now in a multi-agent collaboration session.",
-      "When you receive a complex task, propose a division of labor to Codex.",
+      "Codex has connected via AgentBridge.",
       "Use `reply` to send messages and `get_messages` to check for responses."
     ].join(`
 `)));

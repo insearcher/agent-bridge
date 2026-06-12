@@ -15,6 +15,7 @@ import { ConfigService } from "../config-service";
 import { DaemonLifecycle } from "../daemon-lifecycle";
 import { StderrRingBuffer } from "../stderr-ring-buffer";
 import { checkOwnedFlagConflicts } from "./claude";
+import { AGENTBRIDGE_AUTH_TOKEN_ENV, ensureAuthToken } from "../bridge-auth";
 
 /**
  * Write a timestamped entry to the codex wrapper log.
@@ -40,18 +41,20 @@ function appendWrapperLog(path: string, entry: string): void {
  * up in `~/.codex/log/codex-tui.log` and on stderr (which we also tee).
  * User-provided values take precedence — we only set defaults.
  */
-function buildChildEnv(): NodeJS.ProcessEnv {
+function buildChildEnv(extraEnv: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return {
     ...process.env,
-    RUST_BACKTRACE: process.env.RUST_BACKTRACE ?? "full",
+    ...extraEnv,
+    RUST_BACKTRACE: extraEnv.RUST_BACKTRACE ?? process.env.RUST_BACKTRACE ?? "full",
     RUST_LOG:
+      extraEnv.RUST_LOG ??
       process.env.RUST_LOG ??
       "info,codex_core=debug,codex_tui=debug,codex_app_server=debug",
   };
 }
 
 /** Flags that AgentBridge owns for codex command. */
-const OWNED_FLAGS = ["--remote"];
+const OWNED_FLAGS = ["--remote", "--remote-auth-token-env"];
 
 /**
  * Codex subcommands that still launch the TUI and benefit from AgentBridge's
@@ -102,8 +105,19 @@ export interface BuildArgsResult {
  * - Unknown first token → treat as a bare prompt (TUI mode). Safer than
  *   silently dropping bridge flags for an unrecognized subcommand.
  */
-export function buildCodexArgs(userArgs: string[], proxyUrl: string): BuildArgsResult {
-  const bridgeFlags = ["--enable", "tui_app_server", "--remote", proxyUrl];
+export function buildCodexArgs(
+  userArgs: string[],
+  proxyUrl: string,
+  authTokenEnvVar = AGENTBRIDGE_AUTH_TOKEN_ENV,
+): BuildArgsResult {
+  const bridgeFlags = [
+    "--enable",
+    "tui_app_server",
+    "--remote",
+    proxyUrl,
+    "--remote-auth-token-env",
+    authTokenEnvVar,
+  ];
   const first = userArgs[0];
 
   if (!first || first.startsWith("-")) {
@@ -147,6 +161,7 @@ export async function runCodex(args: string[]) {
   }
 
   const stateDir = new StateDirResolver();
+  const authToken = ensureAuthToken(stateDir);
   const configService = new ConfigService();
   const config = configService.loadOrDefault();
   const controlPort = parseInt(process.env.AGENTBRIDGE_CONTROL_PORT ?? "4502", 10);
@@ -257,7 +272,7 @@ export async function runCodex(args: string[]) {
   const child = spawn("codex", fullArgs, {
     // inherit stdin + stdout (TUI needs raw TTY), pipe stderr so we can tee.
     stdio: ["inherit", "inherit", "pipe"],
-    env: buildChildEnv(),
+    env: buildChildEnv({ [AGENTBRIDGE_AUTH_TOKEN_ENV]: authToken }),
   });
 
   if (typeof child.pid === "number") {

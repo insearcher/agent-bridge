@@ -6,6 +6,7 @@ import {
   CLOSE_CODE_PROBE_IN_PROGRESS,
 } from "./control-protocol";
 import type { ControlClientMessage, ControlServerMessage, DaemonStatus } from "./control-protocol";
+import { withAuthTokenQuery } from "./bridge-auth";
 
 interface DaemonClientEvents {
   codexMessage: [BridgeMessage];
@@ -28,7 +29,7 @@ export class DaemonClient extends EventEmitter<DaemonClientEvents> {
     }
   >();
 
-  constructor(private readonly url: string) {
+  constructor(private readonly url: string, private readonly authToken?: string) {
     super();
   }
 
@@ -49,7 +50,8 @@ export class DaemonClient extends EventEmitter<DaemonClientEvents> {
     const socketId = ++nextSocketId;
 
     await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(this.url);
+      const wsUrl = this.authToken ? withAuthTokenQuery(this.url, this.authToken) : this.url;
+      const ws = new WebSocket(wsUrl);
       let settled = false;
 
       ws.onopen = () => {

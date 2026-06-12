@@ -20,13 +20,13 @@ When Claude Code closes, the foreground MCP process exits while the background d
 
 - A local developer tool for connecting Claude Code and Codex in one workflow
 - A bridge that forwards messages between an MCP channel and the Codex app-server protocol
-- An experimental setup for human-in-the-loop collaboration between multiple agents
+- A transport layer that avoids prescribing agent roles, workflow policy, or project-specific operating rules
 
 **This project is not:**
 
 - A hosted service or multi-tenant system
 - A generic orchestration framework for arbitrary agent backends
-- A hardened security boundary between tools you do not trust
+- A hardened security boundary between tools you do not trust, although local WebSocket connections require a per-state-dir auth token
 
 ## Architecture
 
@@ -57,6 +57,28 @@ When Claude Code closes, the foreground MCP process exits while the background d
 |-----------|------|
 | **Codex -> Claude** | `daemon.ts` captures `agentMessage` -> control WS -> `bridge.ts` -> `notifications/claude/channel` |
 | **Claude -> Codex** | Claude calls the `reply` tool -> `bridge.ts` -> control WS -> `daemon.ts` -> `turn/start` injects into the Codex thread |
+
+### Local transport auth
+
+AgentBridge writes a random auth token to its runtime state directory and uses it for local WebSocket upgrades:
+
+- Claude frontend -> daemon control WS uses `?token=...`.
+- Codex TUI -> proxy uses Codex's `--remote-auth-token-env AGENTBRIDGE_AUTH_TOKEN` flag.
+- `/healthz` and `/readyz` stay unauthenticated so lifecycle checks can run without exposing message injection.
+
+### Diagnostics dashboard
+
+The daemon serves a read-only diagnostics dashboard on the control port (default `4502`):
+
+- `GET /` — live HTML dashboard: connection status (Claude frontend, Codex TUI, app-server), buffers, traffic totals, and an event feed (message forwards with previews, connects/disconnects, rejections).
+- `GET /api/state` — the same state as JSON.
+- `GET /api/events?since=<seq>` — incremental event feed (in-memory ring buffer, default 500 events, configurable via `AGENTBRIDGE_DIAGNOSTICS_CAPACITY`).
+
+All three require the state-dir auth token (`?token=...`). The easiest way in is:
+
+```bash
+agentbridge dashboard   # resolves the token and opens the browser
+```
 
 ### Loop prevention
 
@@ -157,6 +179,7 @@ After modifying AgentBridge source code, re-run `agentbridge dev` to sync change
 | `abg init` | Install plugin, check dependencies (bun/claude/codex), generate `.agentbridge/config.json` |
 | `abg claude [args...]` | Start Claude Code with push channel enabled. Clears any killed sentinel from a previous `kill`. Pass-through args are forwarded to `claude` |
 | `abg codex [args...]` | Start Codex TUI connected to AgentBridge daemon. Manages TUI process lifecycle (pid tracking, cleanup). Pass-through args forwarded to `codex` |
+| `abg dashboard` | Open the daemon diagnostics dashboard in the default browser |
 | `abg kill` | Gracefully stop both daemon and managed Codex TUI, clean up state files, write killed sentinel |
 | `abg dev` | (Dev only) Register local marketplace + force-sync plugin to cache |
 | `abg --help` | Show help |
@@ -251,7 +274,7 @@ agent_bridge/
 | `AGENTBRIDGE_LIVENESS_PROBE_TIMEOUT_MS` | `3000` | Maximum wait for incumbent Claude pong before evicting on contention (issue #68) |
 | `AGENTBRIDGE_STATE_DIR` | Platform default | State directory for pid, status, logs (macOS: `~/Library/Application Support/agentbridge/`, Linux: `$XDG_STATE_HOME/agentbridge/`) |
 | `AGENTBRIDGE_MODE` | `push` | Message delivery mode (`push` for channels, `pull` for API key mode) |
-| `AGENTBRIDGE_DAEMON_ENTRY` | `./daemon.ts` | Override daemon entry point (used by plugin bundles) |
+| `AGENTBRIDGE_DAEMON_ENTRY` | Auto-resolved | Override daemon entry point. Defaults to `./daemon.ts` in source, `./daemon.js` in the plugin bundle, and `../plugins/agentbridge/server/daemon.js` from the bundled CLI. |
 
 ### State Directory
 
@@ -283,17 +306,11 @@ The bridge can enter several dormant states when it cannot accept new MCP replie
 - Single Claude foreground connection; a new Claude session replaces the previous one
 - Fixed ports mean only one AgentBridge instance per machine (multi-project support planned for post-v1)
 
-### Codex git restrictions
-
-Codex runs in a sandboxed environment that **blocks all writes to the `.git` directory**. This means Codex cannot run `git commit`, `git push`, `git pull`, `git checkout -b`, `git merge`, or any other command that modifies git metadata. Attempting these commands will cause the Codex session to hang indefinitely.
-
-**Recommendation:** Let Claude Code handle all git operations (branching, committing, pushing, creating PRs). Codex should focus on code changes and report completed work via `agentMessage`, then Claude Code takes care of the git workflow.
-
 ## Roadmap
 
-- **v1.x (current)**: Improve the single-bridge experience without architectural refactoring -- less noise, better turn discipline, and clearer collaboration modes. See [docs/v1-roadmap.md](docs/v1-roadmap.md).
-- **v2 (planned)**: Introduce the multi-agent foundation -- room-scoped collaboration, stable identity, a formal control protocol, and stronger recovery semantics. See [docs/v2-architecture.md](docs/v2-architecture.md).
-- **v3+ (longer term)**: Explore smarter collaboration, richer policies, and more advanced orchestration across runtimes.
+- **v1.x (current)**: Improve the single-bridge transport without architectural refactoring -- less noise, stronger local auth, better turn-state handling.
+- **v2 (planned)**: Introduce explicit identity/routing primitives without moving orchestration policy into the bridge core. See [docs/v2-architecture.md](docs/v2-architecture.md).
+- **v3+ (longer term)**: Keep advanced policy or orchestration as optional layers above the bridge, not built into message transport.
 
 ## How This Project Was Built
 

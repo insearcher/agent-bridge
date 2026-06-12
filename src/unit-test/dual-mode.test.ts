@@ -233,7 +233,7 @@ describe("Dual-mode transport: reply pending hint", () => {
     adapter.queueForPull(makeBridgeMessage("waiting msg 1"));
     adapter.queueForPull(makeBridgeMessage("waiting msg 2"));
 
-    const result = await adapter.handleReply({ chat_id: "test", text: "hello codex" });
+    const result = await adapter.handleReply({ text: "hello codex" });
     const text = result.content[0].text;
 
     expect(text).toContain("Reply sent to Codex.");
@@ -247,8 +247,18 @@ describe("Dual-mode transport: reply pending hint", () => {
 
     adapter.replySender = async () => ({ success: true });
 
-    const result = await adapter.handleReply({ chat_id: "test", text: "hello codex" });
+    const result = await adapter.handleReply({ text: "hello codex" });
     expect(result.content[0].text).toBe("Reply sent to Codex.");
+  });
+
+  test("handleReply rejects mismatched chat_id", async () => {
+    const adapter = createAdapter("pull");
+    adapter.resolveMode();
+    adapter.replySender = async () => ({ success: true });
+
+    const result = await adapter.handleReply({ chat_id: "wrong-session", text: "hello codex" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("invalid chat_id");
   });
 
   test("handleReply returns error when text is missing", async () => {

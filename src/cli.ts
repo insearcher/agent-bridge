@@ -8,6 +8,7 @@
  *   agentbridge dev         — Register local marketplace + install plugin for local dev
  *   agentbridge claude      — Start Claude Code with push channel flags
  *   agentbridge codex       — Start Codex TUI connected to daemon
+ *   agentbridge dashboard   — Open the daemon diagnostics dashboard
  *   agentbridge kill        — Force kill all AgentBridge processes
  */
 
@@ -41,6 +42,10 @@ async function main() {
       const { runKill } = await import("./cli/kill");
       await runKill();
       break;
+    case "dashboard":
+      const { runDashboard } = await import("./cli/dashboard");
+      await runDashboard();
+      break;
     case "--help":
     case "-h":
     case undefined:
@@ -59,7 +64,7 @@ async function main() {
 
 function printHelp() {
   console.log(`
-AgentBridge — Multi-agent collaboration bridge
+AgentBridge — Local agent transport bridge
 
 Usage:
   agentbridge <command> [args...]
@@ -70,6 +75,7 @@ Commands:
   dev               Register local marketplace + install plugin (for local dev)
   claude [args...]  Start Claude Code with push channel enabled
   codex [args...]   Start Codex TUI connected to AgentBridge daemon
+  dashboard         Open the daemon diagnostics dashboard in a browser
   kill              Force kill all AgentBridge processes
 
 Options:

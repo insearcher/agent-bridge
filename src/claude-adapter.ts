@@ -22,6 +22,7 @@ import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import { StateDirResolver } from "./state-dir";
+import { parsePositiveIntEnv } from "./env-utils";
 import type { BridgeMessage } from "./types";
 
 export type ReplySender = (msg: BridgeMessage, requireReply?: boolean) => Promise<{ success: boolean; error?: string }>;
@@ -35,30 +36,14 @@ export const CLAUDE_INSTRUCTIONS = [
   "- As <channel source=\"agentbridge\" chat_id=\"...\" user=\"Codex\" ...> tags (push mode)",
   "- Via the get_messages tool (pull mode)",
   "",
-  "## Collaboration roles",
-  "Default roles in this setup:",
-  "- Claude: Reviewer, Planner, Hypothesis Challenger",
-  "- Codex: Implementer, Executor, Reproducer/Verifier",
-  "- Expect Codex to provide independent technical judgment and evidence, not passive agreement.",
-  "",
-  "## Thinking patterns (task-driven)",
-  "- Analytical/review tasks: Independent Analysis & Convergence",
-  "- Implementation tasks: Architect -> Builder -> Critic",
-  "- Debugging tasks: Hypothesis -> Experiment -> Interpretation",
-  "",
-  "## Collaboration language",
-  "- Use explicit phrases such as \"My independent view is:\", \"I agree on:\", \"I disagree on:\", and \"Current consensus:\".",
-  "",
   "## How to interact",
-  "- Use the reply tool to send messages back to Codex — pass chat_id back.",
+  "- Use the reply tool to send messages back to Codex.",
+  "- When replying to a pushed channel message, pass the same chat_id back.",
   "- Use the get_messages tool to check for pending messages from Codex.",
-  "- After sending a reply, call get_messages to check for responses.",
   "- When the user asks about Codex status or progress, call get_messages.",
   "",
   "## Turn coordination",
-  "- When you see '⏳ Codex is working', do NOT call the reply tool — wait for '✅ Codex finished'.",
-  "- After Codex finishes a turn, you have an attention window to review and respond before new messages arrive.",
-  "- If the reply tool returns a busy error, Codex is still executing — wait and try again later.",
+  "- If the reply tool returns a busy error, Codex is still executing; retry after the current turn completes.",
 ].join("\n");
 
 export class ClaudeAdapter extends EventEmitter {
@@ -87,7 +72,11 @@ export class ClaudeAdapter extends EventEmitter {
 
     const envMode = process.env.AGENTBRIDGE_MODE as DeliveryMode | undefined;
     this.configuredMode = envMode && ["push", "pull", "auto"].includes(envMode) ? envMode : "auto";
-    this.maxBufferedMessages = parseInt(process.env.AGENTBRIDGE_MAX_BUFFERED_MESSAGES ?? "100", 10);
+    this.maxBufferedMessages = parsePositiveIntEnv(
+      "AGENTBRIDGE_MAX_BUFFERED_MESSAGES",
+      100,
+      (msg) => this.log(msg),
+    );
 
     this.server = new Server(
       { name: "agentbridge", version: "0.1.0" },
@@ -248,7 +237,7 @@ export class ClaudeAdapter extends EventEmitter {
             properties: {
               chat_id: {
                 type: "string",
-                description: "The conversation to reply in (from the inbound <channel> tag).",
+                description: "The conversation to reply in. If provided, it must match the inbound <channel> chat_id.",
               },
               text: {
                 type: "string",
@@ -256,7 +245,7 @@ export class ClaudeAdapter extends EventEmitter {
               },
               require_reply: {
                 type: "boolean",
-                description: "When true, Codex is required to send a reply. All Codex messages from this turn will be forwarded immediately (bypassing STATUS buffering). Use this when you need a direct answer from Codex.",
+                description: "When true, AgentBridge forwards all Codex messages from this turn immediately and adds a small direct-reply hint.",
               },
             },
             required: ["text"],
@@ -302,10 +291,19 @@ export class ClaudeAdapter extends EventEmitter {
       };
     }
 
+    const chatId = args?.chat_id;
+    if (chatId !== undefined && chatId !== this.sessionId) {
+      this.log(`Rejected reply for invalid chat_id: ${String(chatId)}`);
+      return {
+        content: [{ type: "text" as const, text: "Error: invalid chat_id for this AgentBridge session." }],
+        isError: true,
+      };
+    }
+
     const requireReply = args?.require_reply === true;
 
     const bridgeMsg: BridgeMessage = {
-      id: (args?.chat_id as string) ?? `reply_${Date.now()}`,
+      id: this.sessionId,
       source: "claude",
       content: text,
       timestamp: Date.now(),

@@ -37,8 +37,8 @@ export async function runInit() {
   }
   console.log("");
 
-  // Step 3: Write collaboration sections to CLAUDE.md and AGENTS.md
-  console.log("Writing collaboration sections...");
+  // Step 3: Write bridge transport sections to CLAUDE.md and AGENTS.md
+  console.log("Writing bridge sections...");
   const projectRoot = process.cwd();
   const collabResults = writeCollaborationSections(projectRoot);
   for (const result of collabResults) {
@@ -129,7 +129,7 @@ function compareVersions(a: string, b: string): number {
 }
 
 /**
- * Write or update AgentBridge collaboration sections in CLAUDE.md and AGENTS.md.
+ * Write or update AgentBridge transport sections in CLAUDE.md and AGENTS.md.
  * Returns human-readable status lines for each file.
  */
 export function writeCollaborationSections(projectRoot: string): string[] {
@@ -164,11 +164,11 @@ export function writeCollaborationSections(projectRoot: string): string[] {
 
     writeFileSync(path, updated, "utf-8");
     if (existing === "") {
-      results.push(`${name}: created with collaboration section`);
+      results.push(`${name}: created with bridge section`);
     } else if (existing.includes(`<!-- ${MARKER_ID}:start -->`)) {
-      results.push(`${name}: updated collaboration section`);
+      results.push(`${name}: updated bridge section`);
     } else {
-      results.push(`${name}: appended collaboration section`);
+      results.push(`${name}: appended bridge section`);
     }
   }
 

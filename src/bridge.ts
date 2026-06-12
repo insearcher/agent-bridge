@@ -11,6 +11,7 @@ import {
   CLOSE_CODE_EVICTED_STALE,
   CLOSE_CODE_PROBE_IN_PROGRESS,
 } from "./control-protocol";
+import { ensureAuthToken } from "./bridge-auth";
 import type { BridgeMessage } from "./types";
 
 const stateDir = new StateDirResolver();
@@ -21,9 +22,10 @@ const config = configService.loadOrDefault();
 const CONTROL_PORT = parseInt(process.env.AGENTBRIDGE_CONTROL_PORT ?? "4502", 10);
 const daemonLifecycle = new DaemonLifecycle({ stateDir, controlPort: CONTROL_PORT, log });
 const CONTROL_WS_URL = daemonLifecycle.controlWsUrl;
+const AUTH_TOKEN = ensureAuthToken(stateDir);
 
 const claude = new ClaudeAdapter(stateDir.logFile);
-const daemonClient = new DaemonClient(CONTROL_WS_URL);
+const daemonClient = new DaemonClient(CONTROL_WS_URL, AUTH_TOKEN);
 
 let shuttingDown = false;
 let daemonDisabled = false;
@@ -77,9 +79,7 @@ daemonClient.on("status", (status) => {
     void claude.pushNotification(systemMessage(
       "system_tui_kickoff",
       [
-        "🤝 Codex has connected via AgentBridge.",
-        "You are now in a multi-agent collaboration session.",
-        "When you receive a complex task, propose a division of labor to Codex.",
+        "Codex has connected via AgentBridge.",
         "Use `reply` to send messages and `get_messages` to check for responses.",
       ].join("\n"),
     ));

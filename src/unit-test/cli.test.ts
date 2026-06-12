@@ -112,6 +112,17 @@ describe("CLI: owned flag conflict detection", () => {
     expect(exited).toBe(true);
   });
 
+  test("detects --remote-auth-token-env conflict", () => {
+    const args = ["--remote-auth-token-env", "EVIL_TOKEN"];
+    const ownedFlags = ["--remote", "--remote-auth-token-env"];
+    let exited = false;
+    const origExit = process.exit;
+    process.exit = (() => { exited = true; }) as any;
+    checkOwnedFlagConflicts(args, "agentbridge codex", ownedFlags);
+    process.exit = origExit;
+    expect(exited).toBe(true);
+  });
+
   test("fallback message uses correct native command name", () => {
     const args = ["--remote", "ws://foo"];
     const ownedFlags = ["--remote"];
@@ -130,7 +141,14 @@ describe("CLI: owned flag conflict detection", () => {
 
 describe("CLI: buildCodexArgs", () => {
   const PROXY = "ws://127.0.0.1:4501";
-  const BRIDGE = ["--enable", "tui_app_server", "--remote", PROXY];
+  const BRIDGE = [
+    "--enable",
+    "tui_app_server",
+    "--remote",
+    PROXY,
+    "--remote-auth-token-env",
+    "AGENTBRIDGE_AUTH_TOKEN",
+  ];
 
   test("bare codex (no args) injects bridge flags at front", () => {
     const r = buildCodexArgs([], PROXY);
@@ -242,5 +260,18 @@ describe("CLI: buildCodexArgs", () => {
     const r = buildCodexArgs(["a"], PROXY);
     expect(r.fullArgs).toEqual(["a"]);
     expect(r.injectedBridgeFlags).toBe(false);
+  });
+
+  test("custom auth token env var can be injected for tests", () => {
+    const r = buildCodexArgs([], PROXY, "CUSTOM_TOKEN_ENV");
+    expect(r.fullArgs).toEqual([
+      "--enable",
+      "tui_app_server",
+      "--remote",
+      PROXY,
+      "--remote-auth-token-env",
+      "CUSTOM_TOKEN_ENV",
+    ]);
+    expect(r.injectedBridgeFlags).toBe(true);
   });
 });

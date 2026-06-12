@@ -1,11 +1,30 @@
 import { spawn, execFileSync } from "node:child_process";
 import { existsSync, readFileSync, unlinkSync, writeFileSync, openSync, closeSync, constants } from "node:fs";
+import { basename, extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StateDirResolver } from "./state-dir";
+import { AGENTBRIDGE_AUTH_TOKEN_ENV, ensureAuthToken } from "./bridge-auth";
 
-// When bundled into a Claude Code plugin, the frontend runs from the plugin
-// cache directory and must launch the sibling daemon bundle from there.
-const DAEMON_ENTRY = process.env.AGENTBRIDGE_DAEMON_ENTRY ?? "./daemon.ts";
+export function resolveDefaultDaemonEntry(modulePath: string): string {
+  if (extname(modulePath) === ".ts") {
+    return "./daemon.ts";
+  }
+
+  if (basename(modulePath) === "cli.js") {
+    return "../plugins/agentbridge/server/daemon.js";
+  }
+
+  // Plugin bridge-server.js runs from plugins/agentbridge/server and should
+  // launch the sibling daemon bundle from the same directory.
+  return "./daemon.js";
+}
+
+export function isAgentBridgeDaemonCommand(cmd: string): boolean {
+  return cmd.includes("daemon") && /agent[-_]?bridge/.test(cmd);
+}
+
+const CURRENT_MODULE_PATH = fileURLToPath(import.meta.url);
+const DAEMON_ENTRY = process.env.AGENTBRIDGE_DAEMON_ENTRY ?? resolveDefaultDaemonEntry(CURRENT_MODULE_PATH);
 const DAEMON_PATH = fileURLToPath(new URL(DAEMON_ENTRY, import.meta.url));
 
 export interface DaemonLifecycleOptions {
@@ -192,6 +211,7 @@ export class DaemonLifecycle {
   /** Launch daemon as detached background process. */
   private launch(): void {
     this.stateDir.ensure();
+    const authToken = ensureAuthToken(this.stateDir);
     this.log(`Launching detached daemon on control port ${this.controlPort}`);
 
     const daemonProc = spawn(process.execPath, ["run", DAEMON_PATH], {
@@ -200,6 +220,7 @@ export class DaemonLifecycle {
         ...process.env,
         AGENTBRIDGE_CONTROL_PORT: String(this.controlPort),
         AGENTBRIDGE_STATE_DIR: this.stateDir.dir,
+        [AGENTBRIDGE_AUTH_TOKEN_ENV]: authToken,
       },
       detached: true,
       stdio: "ignore",
@@ -327,7 +348,7 @@ export class DaemonLifecycle {
     // the live process is actually AgentBridge.
     try {
       const cmd = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf-8" }).trim();
-      return cmd.includes("daemon") && (cmd.includes("agentbridge") || cmd.includes("agent_bridge"));
+      return isAgentBridgeDaemonCommand(cmd);
     } catch {
       // ps failed — process may have exited between our check and the ps call
       return false;

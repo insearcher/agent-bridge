@@ -436,6 +436,8 @@ describe("E2E: CLI surface", () => {
         "tui_app_server",
         "--remote",
         `ws://127.0.0.1:${harness.proxyPort}`,
+        "--remote-auth-token-env",
+        "AGENTBRIDGE_AUTH_TOKEN",
         "--model",
         "o3",
       ]);
@@ -451,6 +453,10 @@ describe("E2E: CLI surface", () => {
       const enableConflict = await harness.runCli(["codex", "--enable", "tui_app_server"]);
       expect(enableConflict.code).toBe(1);
       expect(enableConflict.stderr).toContain("\"--enable tui_app_server\" is automatically set");
+
+      const authConflict = await harness.runCli(["codex", "--remote-auth-token-env", "OTHER_TOKEN"]);
+      expect(authConflict.code).toBe(1);
+      expect(authConflict.stderr).toContain("\"--remote-auth-token-env\" is automatically set by agentbridge codex");
 
       expect(harness.readShimCalls("codex")).toHaveLength(0);
       expect(harness.readLaunches()).toHaveLength(0);
@@ -479,6 +485,8 @@ describe("E2E: CLI surface", () => {
         "tui_app_server",
         "--remote",
         `ws://127.0.0.1:${harness.proxyPort}`,
+        "--remote-auth-token-env",
+        "AGENTBRIDGE_AUTH_TOKEN",
         "--profile",
         "default",
       ]);
@@ -506,6 +514,8 @@ describe("E2E: CLI surface", () => {
         expect(invocation.args[0]).toBe("--enable");
         expect(invocation.args[2]).toBe("--remote");
         expect(invocation.args[3]).toBe(`ws://127.0.0.1:${harness.proxyPort}`);
+        expect(invocation.args[4]).toBe("--remote-auth-token-env");
+        expect(invocation.args[5]).toBe("AGENTBRIDGE_AUTH_TOKEN");
       }
     });
   }, 30000);
@@ -596,6 +606,8 @@ describe("E2E: CLI surface", () => {
         .readShimCalls("codex")
         .find((entry) => entry.args[0] === "--enable");
       expect(codexRun?.args[3]).toBe(`ws://127.0.0.1:${harness.proxyPort}`);
+      expect(codexRun?.args[4]).toBe("--remote-auth-token-env");
+      expect(codexRun?.args[5]).toBe("AGENTBRIDGE_AUTH_TOKEN");
     });
   }, 30000);
 });

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  BRIDGE_CONTRACT_REMINDER,
+  REPLY_REQUIRED_INSTRUCTION,
   StatusBuffer,
   classifyMessage,
   parseMarker,
@@ -187,10 +187,11 @@ describe("StatusBuffer pause/resume", () => {
   });
 });
 
-describe("BRIDGE_CONTRACT_REMINDER", () => {
-  test("contains marker instructions", () => {
-    expect(BRIDGE_CONTRACT_REMINDER).toContain("[IMPORTANT]");
-    expect(BRIDGE_CONTRACT_REMINDER).toContain("[STATUS]");
-    expect(BRIDGE_CONTRACT_REMINDER).toContain("[FYI]");
+describe("REPLY_REQUIRED_INSTRUCTION", () => {
+  test("is transport-only and does not impose markers or policy", () => {
+    expect(REPLY_REQUIRED_INSTRUCTION).toContain("direct reply");
+    expect(REPLY_REQUIRED_INSTRUCTION).not.toContain("[IMPORTANT]");
+    expect(REPLY_REQUIRED_INSTRUCTION).not.toContain("git");
+    expect(REPLY_REQUIRED_INSTRUCTION).not.toContain("role");
   });
 });

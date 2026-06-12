@@ -18,6 +18,7 @@ const TEST_APP_PORT = 14500;
 const TEST_PROXY_PORT = 14501;
 const TEST_STATE_DIR = `/tmp/agentbridge-e2e-test-${TEST_CONTROL_PORT}`;
 const TEST_PID_FILE = join(TEST_STATE_DIR, "daemon.pid");
+const TEST_AUTH_TOKEN_FILE = join(TEST_STATE_DIR, "auth-token");
 const HEALTH_URL = `http://127.0.0.1:${TEST_CONTROL_PORT}/healthz`;
 const WS_URL = `ws://127.0.0.1:${TEST_CONTROL_PORT}/ws`;
 const DAEMON_PATH = fileURLToPath(new URL("../daemon.ts", import.meta.url));
@@ -72,6 +73,14 @@ function cleanup() {
   try { rmSync(TEST_STATE_DIR, { recursive: true, force: true }); } catch {}
 }
 
+function readAuthToken(): string {
+  return readFileSync(TEST_AUTH_TOKEN_FILE, "utf-8").trim();
+}
+
+function createClient(): DaemonClient {
+  return new DaemonClient(WS_URL, readAuthToken());
+}
+
 describe("E2E: daemon lifecycle + reconnect", () => {
   afterAll(async () => {
     await killDaemon();
@@ -99,8 +108,36 @@ describe("E2E: daemon lifecycle + reconnect", () => {
     expect(pid).toBeGreaterThan(0);
   });
 
+  test("control websocket rejects unauthenticated clients", async () => {
+    await expect(new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(WS_URL);
+      const timer = setTimeout(() => {
+        try { ws.close(); } catch {}
+        reject(new Error("unauthenticated websocket was not rejected"));
+      }, 1000);
+
+      ws.onopen = () => {
+        clearTimeout(timer);
+        try { ws.close(); } catch {}
+        reject(new Error("unauthenticated websocket unexpectedly opened"));
+      };
+      ws.onerror = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      ws.onclose = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    })).resolves.toBeUndefined();
+  }, 10000);
+
+  test("auth token file is written", () => {
+    expect(readAuthToken()).toMatch(/^[a-f0-9]{64}$/);
+  });
+
   test("DaemonClient connects and receives status", async () => {
-    const client = new DaemonClient(WS_URL);
+    const client = createClient();
     await client.connect();
 
     const statusPromise = new Promise<any>((resolve) => {
@@ -116,8 +153,25 @@ describe("E2E: daemon lifecycle + reconnect", () => {
     await client.disconnect();
   }, 10000);
 
+  test("authenticated but unattached client cannot send Codex messages", async () => {
+    const client = createClient();
+    await client.connect();
+
+    const result = await client.sendReply({
+      id: "test_unattached_reply",
+      source: "claude",
+      content: "hello codex",
+      timestamp: Date.now(),
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("not attached");
+
+    await client.disconnect();
+  }, 10000);
+
   test("sendReply fails gracefully when Codex TUI is not connected", async () => {
-    const client = new DaemonClient(WS_URL);
+    const client = createClient();
     await client.connect();
     client.attachClaude();
 
@@ -139,7 +193,7 @@ describe("E2E: daemon lifecycle + reconnect", () => {
   }, 10000);
 
   test("client detects daemon shutdown via disconnect event", async () => {
-    const client = new DaemonClient(WS_URL);
+    const client = createClient();
     await client.connect();
     client.attachClaude();
 
@@ -164,7 +218,7 @@ describe("E2E: daemon lifecycle + reconnect", () => {
     expect(healthy).toBe(true);
 
     // Connect a new client (simulating bridge.ts reconnect flow)
-    const client = new DaemonClient(WS_URL);
+    const client = createClient();
     await client.connect();
 
     const statusPromise = new Promise<any>((resolve) => {
@@ -184,7 +238,7 @@ describe("E2E: daemon lifecycle + reconnect", () => {
     const healthy1 = await waitForHealth(10, 100);
     expect(healthy1).toBe(true);
 
-    const client = new DaemonClient(WS_URL);
+    const client = createClient();
     await client.connect();
     client.attachClaude();
 
@@ -207,7 +261,7 @@ describe("E2E: daemon lifecycle + reconnect", () => {
     expect(healthy2).toBe(true);
 
     // Reconnect — same flow as bridge.ts reconnectToDaemon()
-    const client2 = new DaemonClient(WS_URL);
+    const client2 = createClient();
     await client2.connect();
 
     const status2 = new Promise<any>((resolve) => {

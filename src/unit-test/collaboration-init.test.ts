@@ -29,13 +29,15 @@ describe("writeCollaborationSections", () => {
     const claude = readFileSync(join(tempDir, "CLAUDE.md"), "utf-8");
     expect(claude).toContain(START);
     expect(claude).toContain(END);
-    expect(claude).toContain("Multi-Agent Collaboration");
+    expect(claude).toContain("## AgentBridge");
+    expect(claude).toContain("Transport");
     expect(claude).toContain("Codex");
 
     const agents = readFileSync(join(tempDir, "AGENTS.md"), "utf-8");
     expect(agents).toContain(START);
     expect(agents).toContain(END);
-    expect(agents).toContain("Multi-Agent Collaboration");
+    expect(agents).toContain("## AgentBridge");
+    expect(agents).toContain("Transport");
     expect(agents).toContain("Claude");
   });
 
@@ -53,7 +55,7 @@ describe("writeCollaborationSections", () => {
     expect(claude).toContain("Do not break things.");
     // New section appended
     expect(claude).toContain(START);
-    expect(claude).toContain("Multi-Agent Collaboration");
+    expect(claude).toContain("## AgentBridge");
   });
 
   test("replaces existing markers on re-run", () => {
@@ -89,8 +91,8 @@ describe("writeCollaborationSections", () => {
     expect(result).toContain("## Git Rules");
     expect(result).toContain("Always use feature branches");
     expect(result).toContain("Squash merge only");
-    // Collaboration section added
-    expect(result).toContain("Multi-Agent Collaboration");
+    // Bridge section added
+    expect(result).toContain("## AgentBridge");
   });
 
   test("skips malformed file instead of corrupting it", () => {
@@ -121,7 +123,7 @@ describe("writeCollaborationSections", () => {
 
     const updated = readFileSync(join(tempDir, "CLAUDE.md"), "utf-8");
     expect(updated).not.toContain("OLD COLLABORATION CONTENT");
-    expect(updated).toContain("Multi-Agent Collaboration");
+    expect(updated).toContain("## AgentBridge");
     expect(updated).toContain("# Project");
   });
 });

@@ -14,6 +14,8 @@ import { createInterface } from "node:readline";
 import { EventEmitter } from "node:events";
 import { appendFileSync } from "node:fs";
 import { StateDirResolver } from "./state-dir";
+import { AGENTBRIDGE_AUTH_TOKEN_ENV, requestHasValidAuthToken } from "./bridge-auth";
+import { parsePositiveIntEnv } from "./env-utils";
 import type { BridgeMessage } from "./types";
 import type { ServerWebSocket } from "bun";
 import {
@@ -106,6 +108,9 @@ export class CodexAdapter extends EventEmitter {
   private replayingBufferedMessages = false;
   // Generation counter to prevent stale app-server close handlers from interfering
   private appServerGeneration = 0;
+  private readonly proxyAuthToken: string;
+  private readonly maxSecondaryBufferedMessages: number;
+  private readonly maxPendingTuiMessages: number;
 
   // Outage recovery window — when app-server is unintentionally down, buffer
   // outbound TUI messages briefly so short upstream blips don't kill the TUI.
@@ -140,11 +145,27 @@ export class CodexAdapter extends EventEmitter {
   }>();
   private static readonly SESSION_REPLAY_TIMEOUT_MS = 5000;
 
-  constructor(appPort = 4500, proxyPort = 4501, logFile = new StateDirResolver().logFile) {
+  constructor(
+    appPort = 4500,
+    proxyPort = 4501,
+    logFile = new StateDirResolver().logFile,
+    proxyAuthToken = process.env[AGENTBRIDGE_AUTH_TOKEN_ENV] ?? "",
+  ) {
     super();
     this.appPort = appPort;
     this.proxyPort = proxyPort;
     this.logFile = logFile;
+    this.proxyAuthToken = proxyAuthToken;
+    this.maxSecondaryBufferedMessages = parsePositiveIntEnv(
+      "AGENTBRIDGE_MAX_SECONDARY_BUFFERED_MESSAGES",
+      100,
+      (msg) => this.log(msg),
+    );
+    this.maxPendingTuiMessages = parsePositiveIntEnv(
+      "AGENTBRIDGE_MAX_PENDING_TUI_MESSAGES",
+      100,
+      (msg) => this.log(msg),
+    );
   }
 
   get appServerUrl() { return `ws://127.0.0.1:${this.appPort}`; }
@@ -697,11 +718,21 @@ export class CodexAdapter extends EventEmitter {
         const isUpgrade = req.headers.get("upgrade")?.toLowerCase() === "websocket";
         self.log(`HTTP ${req.method} ${url.pathname} (upgrade=${isUpgrade})`);
         if (url.pathname === "/healthz" || url.pathname === "/readyz") {
-          return fetch(`http://127.0.0.1:${self.appPort}${url.pathname}`);
+          return fetch(`http://127.0.0.1:${self.appPort}${url.pathname}`).catch(
+            () => new Response("codex app-server unreachable", { status: 503 }),
+          );
+        }
+        if (!isUpgrade) {
+          self.log(`WARNING: non-upgrade HTTP request not handled: ${req.method} ${url.pathname}`);
+          return new Response("AgentBridge Codex Proxy");
+        }
+        if (!requestHasValidAuthToken(req, self.proxyAuthToken)) {
+          self.log(`Rejected unauthenticated Codex proxy WebSocket request: ${req.method} ${url.pathname}`);
+          return new Response("Unauthorized", { status: 401 });
         }
         if (server.upgrade(req, { data: { connId: 0 } })) return undefined;
-        self.log(`WARNING: non-upgrade HTTP request not handled: ${req.method} ${url.pathname}`);
-        return new Response("AgentBridge Codex Proxy");
+        self.log(`WARNING: WebSocket upgrade failed: ${req.method} ${url.pathname}`);
+        return new Response("WebSocket upgrade failed", { status: 400 });
       },
       websocket: {
         open: (ws: ServerWebSocket<TuiSocketData>) => self.onTuiConnect(ws),
@@ -908,6 +939,13 @@ export class CodexAdapter extends EventEmitter {
       if (secondary.appServerWs && secondary.appServerWs.readyState === WebSocket.OPEN) {
         try { secondary.appServerWs.send(data); } catch {}
       } else {
+        if (secondary.buffer.length >= this.maxSecondaryBufferedMessages) {
+          this.log(
+            `Secondary conn #${connId}: buffer overflow (${secondary.buffer.length}/${this.maxSecondaryBufferedMessages}) — closing TUI`,
+          );
+          try { ws.close(1011, "agentbridge: secondary TUI buffer overflow"); } catch {}
+          return;
+        }
         secondary.buffer.push(data);
       }
       return;
@@ -979,6 +1017,15 @@ export class CodexAdapter extends EventEmitter {
 
       // Buffer raw messages while reconnecting app-server for a fresh session
       if (this.reconnectingForNewSession) {
+        if (this.pendingTuiMessages.length >= this.maxPendingTuiMessages) {
+          this.log(
+            `Pending TUI buffer overflow during app-server reconnect (${this.pendingTuiMessages.length}/${this.maxPendingTuiMessages}) — closing TUI`,
+          );
+          this.pendingTuiMessages = [];
+          this.reconnectingForNewSession = false;
+          try { ws.close(1011, "agentbridge: pending TUI buffer overflow"); } catch {}
+          return;
+        }
         this.pendingTuiMessages.push(data);
         return;
       }

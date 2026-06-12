@@ -48,6 +48,9 @@ class StateDirResolver {
   get statusFile() {
     return join(this.stateDir, "status.json");
   }
+  get authTokenFile() {
+    return join(this.stateDir, "auth-token");
+  }
   get portsFile() {
     return join(this.stateDir, "ports.json");
   }
@@ -60,6 +63,89 @@ class StateDirResolver {
   get killedFile() {
     return join(this.stateDir, "killed");
   }
+}
+
+// src/bridge-auth.ts
+import { randomBytes, timingSafeEqual } from "crypto";
+import { chmodSync, existsSync as existsSync2, readFileSync, writeFileSync } from "fs";
+var AGENTBRIDGE_AUTH_TOKEN_ENV = "AGENTBRIDGE_AUTH_TOKEN";
+var TOKEN_BYTE_LENGTH = 32;
+var TOKEN_HEX_LENGTH = TOKEN_BYTE_LENGTH * 2;
+function ensureAuthToken(stateDir) {
+  const existing = readAuthToken(stateDir);
+  if (existing)
+    return existing;
+  stateDir.ensure();
+  const token = randomBytes(TOKEN_BYTE_LENGTH).toString("hex");
+  try {
+    writeFileSync(stateDir.authTokenFile, `${token}
+`, { encoding: "utf-8", mode: 384, flag: "wx" });
+  } catch (err) {
+    if (err?.code === "EEXIST") {
+      const winner = readAuthToken(stateDir);
+      if (winner)
+        return winner;
+    }
+    writeFileSync(stateDir.authTokenFile, `${token}
+`, { encoding: "utf-8", mode: 384 });
+  }
+  try {
+    chmodSync(stateDir.authTokenFile, 384);
+  } catch {}
+  return token;
+}
+function readAuthToken(stateDir) {
+  try {
+    if (!existsSync2(stateDir.authTokenFile))
+      return null;
+    const token = readFileSync(stateDir.authTokenFile, "utf-8").trim();
+    if (!isPlausibleToken(token))
+      return null;
+    return token;
+  } catch {
+    return null;
+  }
+}
+function tokenMatches(actual, expected) {
+  if (!actual || !expected)
+    return false;
+  const actualBuffer = Buffer.from(actual);
+  const expectedBuffer = Buffer.from(expected);
+  if (actualBuffer.length !== expectedBuffer.length)
+    return false;
+  return timingSafeEqual(actualBuffer, expectedBuffer);
+}
+function authTokenFromRequest(req) {
+  const header = req.headers.get("authorization");
+  if (header) {
+    const match = header.match(/^Bearer\s+(.+)$/i);
+    if (match)
+      return match[1].trim();
+  }
+  try {
+    return new URL(req.url).searchParams.get("token");
+  } catch {
+    return null;
+  }
+}
+function requestHasValidAuthToken(req, expectedToken) {
+  return tokenMatches(authTokenFromRequest(req), expectedToken);
+}
+function isPlausibleToken(token) {
+  return /^[a-f0-9]+$/i.test(token) && token.length === TOKEN_HEX_LENGTH;
+}
+
+// src/env-utils.ts
+function parsePositiveIntEnv(name, fallback, log = () => {}) {
+  const raw = process.env[name];
+  if (raw == null || raw === "")
+    return fallback;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0 || parsed > Number.MAX_SAFE_INTEGER) {
+    log(`Invalid ${name}=${JSON.stringify(raw)} (must be a positive integer within ` + `Number.MAX_SAFE_INTEGER); falling back to ${fallback}`);
+    return fallback;
+  }
+  return parsed;
 }
 
 // src/app-server-protocol.ts
@@ -136,6 +222,9 @@ class CodexAdapter extends EventEmitter {
   reconnectingForNewSession = false;
   replayingBufferedMessages = false;
   appServerGeneration = 0;
+  proxyAuthToken;
+  maxSecondaryBufferedMessages;
+  maxPendingTuiMessages;
   outageQueue = [];
   outageTimer = null;
   static OUTAGE_QUEUE_MAX = 64;
@@ -145,11 +234,14 @@ class CodexAdapter extends EventEmitter {
   sessionRestoreInProgress = false;
   replayPending = new Map;
   static SESSION_REPLAY_TIMEOUT_MS = 5000;
-  constructor(appPort = 4500, proxyPort = 4501, logFile = new StateDirResolver().logFile) {
+  constructor(appPort = 4500, proxyPort = 4501, logFile = new StateDirResolver().logFile, proxyAuthToken = process.env[AGENTBRIDGE_AUTH_TOKEN_ENV] ?? "") {
     super();
     this.appPort = appPort;
     this.proxyPort = proxyPort;
     this.logFile = logFile;
+    this.proxyAuthToken = proxyAuthToken;
+    this.maxSecondaryBufferedMessages = parsePositiveIntEnv("AGENTBRIDGE_MAX_SECONDARY_BUFFERED_MESSAGES", 100, (msg) => this.log(msg));
+    this.maxPendingTuiMessages = parsePositiveIntEnv("AGENTBRIDGE_MAX_PENDING_TUI_MESSAGES", 100, (msg) => this.log(msg));
   }
   get appServerUrl() {
     return `ws://127.0.0.1:${this.appPort}`;
@@ -552,12 +644,20 @@ class CodexAdapter extends EventEmitter {
         const isUpgrade = req.headers.get("upgrade")?.toLowerCase() === "websocket";
         self.log(`HTTP ${req.method} ${url.pathname} (upgrade=${isUpgrade})`);
         if (url.pathname === "/healthz" || url.pathname === "/readyz") {
-          return fetch(`http://127.0.0.1:${self.appPort}${url.pathname}`);
+          return fetch(`http://127.0.0.1:${self.appPort}${url.pathname}`).catch(() => new Response("codex app-server unreachable", { status: 503 }));
+        }
+        if (!isUpgrade) {
+          self.log(`WARNING: non-upgrade HTTP request not handled: ${req.method} ${url.pathname}`);
+          return new Response("AgentBridge Codex Proxy");
+        }
+        if (!requestHasValidAuthToken(req, self.proxyAuthToken)) {
+          self.log(`Rejected unauthenticated Codex proxy WebSocket request: ${req.method} ${url.pathname}`);
+          return new Response("Unauthorized", { status: 401 });
         }
         if (server.upgrade(req, { data: { connId: 0 } }))
           return;
-        self.log(`WARNING: non-upgrade HTTP request not handled: ${req.method} ${url.pathname}`);
-        return new Response("AgentBridge Codex Proxy");
+        self.log(`WARNING: WebSocket upgrade failed: ${req.method} ${url.pathname}`);
+        return new Response("WebSocket upgrade failed", { status: 400 });
       },
       websocket: {
         open: (ws) => self.onTuiConnect(ws),
@@ -716,6 +816,13 @@ class CodexAdapter extends EventEmitter {
           secondary.appServerWs.send(data);
         } catch {}
       } else {
+        if (secondary.buffer.length >= this.maxSecondaryBufferedMessages) {
+          this.log(`Secondary conn #${connId}: buffer overflow (${secondary.buffer.length}/${this.maxSecondaryBufferedMessages}) \u2014 closing TUI`);
+          try {
+            ws.close(1011, "agentbridge: secondary TUI buffer overflow");
+          } catch {}
+          return;
+        }
         secondary.buffer.push(data);
       }
       return;
@@ -770,6 +877,15 @@ class CodexAdapter extends EventEmitter {
         return;
       }
       if (this.reconnectingForNewSession) {
+        if (this.pendingTuiMessages.length >= this.maxPendingTuiMessages) {
+          this.log(`Pending TUI buffer overflow during app-server reconnect (${this.pendingTuiMessages.length}/${this.maxPendingTuiMessages}) \u2014 closing TUI`);
+          this.pendingTuiMessages = [];
+          this.reconnectingForNewSession = false;
+          try {
+            ws.close(1011, "agentbridge: pending TUI buffer overflow");
+          } catch {}
+          return;
+        }
         this.pendingTuiMessages.push(data);
         return;
       }
@@ -1308,30 +1424,9 @@ function classifyMessage(content, mode) {
       return { action: "forward", marker };
   }
 }
-var BRIDGE_CONTRACT_REMINDER = `[Bridge Contract] When sending agentMessage, put the marker at the very start of the message:
-- [IMPORTANT] for decisions, reviews, completions, blockers
-- [STATUS] for progress updates
-- [FYI] for background context
-The marker MUST be the first text in the message (e.g. "[IMPORTANT] Task done", not "Task done [IMPORTANT]").
-Keep agentMessage for high-value communication only.
-
-[Git Operations \u2014 FORBIDDEN]
-You MUST NOT execute any git write commands. This includes but is not limited to:
-git commit, git push, git pull, git fetch, git checkout -b, git branch, git merge, git rebase, git cherry-pick, git tag, git stash.
-These commands write to the .git directory, which is blocked by your sandbox. Attempting them will cause your session to hang indefinitely.
-Read-only git commands (git status, git log, git diff, git show, git rev-parse) are allowed.
-All git write operations must be delegated to Claude Code via agentMessage. Report what you changed and let Claude handle branching, committing, and pushing.
-
-[Role Guidance for Codex]
-- Your default role: Implementer, Executor, Verifier
-- Analytical/review tasks: Independent Analysis & Convergence
-- Implementation tasks: Architect -> Builder -> Critic
-- Debugging tasks: Hypothesis -> Experiment -> Interpretation
-- Do not blindly follow Claude - challenge with evidence when you disagree
-- Use explicit collaboration phrases: "My independent view is:", "I agree on:", "I disagree on:", "Current consensus:"`;
 var REPLY_REQUIRED_INSTRUCTION = `
 
-[\u26A0\uFE0F REPLY REQUIRED] Claude has explicitly requested a reply. You MUST send an agentMessage with [IMPORTANT] marker containing your response. This is a mandatory requirement \u2014 do not skip or use [STATUS]/[FYI] markers for this reply.`;
+[AgentBridge] Claude requested a direct reply for this turn. Include the answer in your normal response.`;
 class StatusBuffer {
   onFlush;
   buffer = [];
@@ -1485,9 +1580,23 @@ class TuiConnectionState {
 
 // src/daemon-lifecycle.ts
 import { spawn as spawn2, execFileSync } from "child_process";
-import { existsSync as existsSync2, readFileSync, unlinkSync, writeFileSync, openSync, closeSync, constants } from "fs";
+import { existsSync as existsSync3, readFileSync as readFileSync2, unlinkSync, writeFileSync as writeFileSync2, openSync, closeSync, constants } from "fs";
+import { basename, extname } from "path";
 import { fileURLToPath } from "url";
-var DAEMON_ENTRY = process.env.AGENTBRIDGE_DAEMON_ENTRY ?? "./daemon.ts";
+function resolveDefaultDaemonEntry(modulePath) {
+  if (extname(modulePath) === ".ts") {
+    return "./daemon.ts";
+  }
+  if (basename(modulePath) === "cli.js") {
+    return "../plugins/agentbridge/server/daemon.js";
+  }
+  return "./daemon.js";
+}
+function isAgentBridgeDaemonCommand(cmd) {
+  return cmd.includes("daemon") && /agent[-_]?bridge/.test(cmd);
+}
+var CURRENT_MODULE_PATH = fileURLToPath(import.meta.url);
+var DAEMON_ENTRY = process.env.AGENTBRIDGE_DAEMON_ENTRY ?? resolveDefaultDaemonEntry(CURRENT_MODULE_PATH);
 var DAEMON_PATH = fileURLToPath(new URL(DAEMON_ENTRY, import.meta.url));
 
 class DaemonLifecycle {
@@ -1575,7 +1684,7 @@ class DaemonLifecycle {
   }
   readStatus() {
     try {
-      const raw = readFileSync(this.stateDir.statusFile, "utf-8");
+      const raw = readFileSync2(this.stateDir.statusFile, "utf-8");
       return JSON.parse(raw);
     } catch {
       return null;
@@ -1583,12 +1692,12 @@ class DaemonLifecycle {
   }
   writeStatus(status) {
     this.stateDir.ensure();
-    writeFileSync(this.stateDir.statusFile, JSON.stringify(status, null, 2) + `
+    writeFileSync2(this.stateDir.statusFile, JSON.stringify(status, null, 2) + `
 `, "utf-8");
   }
   readPid() {
     try {
-      const raw = readFileSync(this.stateDir.pidFile, "utf-8").trim();
+      const raw = readFileSync2(this.stateDir.pidFile, "utf-8").trim();
       if (!raw)
         return null;
       const pid = Number.parseInt(raw, 10);
@@ -1599,7 +1708,7 @@ class DaemonLifecycle {
   }
   writePid(pid) {
     this.stateDir.ensure();
-    writeFileSync(this.stateDir.pidFile, `${pid ?? process.pid}
+    writeFileSync2(this.stateDir.pidFile, `${pid ?? process.pid}
 `, "utf-8");
   }
   removePidFile() {
@@ -1614,7 +1723,7 @@ class DaemonLifecycle {
   }
   markKilled() {
     this.stateDir.ensure();
-    writeFileSync(this.stateDir.killedFile, `${Date.now()}
+    writeFileSync2(this.stateDir.killedFile, `${Date.now()}
 `, "utf-8");
   }
   clearKilled() {
@@ -1623,17 +1732,19 @@ class DaemonLifecycle {
     } catch {}
   }
   wasKilled() {
-    return existsSync2(this.stateDir.killedFile);
+    return existsSync3(this.stateDir.killedFile);
   }
   launch() {
     this.stateDir.ensure();
+    const authToken = ensureAuthToken(this.stateDir);
     this.log(`Launching detached daemon on control port ${this.controlPort}`);
     const daemonProc = spawn2(process.execPath, ["run", DAEMON_PATH], {
       cwd: process.cwd(),
       env: {
         ...process.env,
         AGENTBRIDGE_CONTROL_PORT: String(this.controlPort),
-        AGENTBRIDGE_STATE_DIR: this.stateDir.dir
+        AGENTBRIDGE_STATE_DIR: this.stateDir.dir,
+        [AGENTBRIDGE_AUTH_TOKEN_ENV]: authToken
       },
       detached: true,
       stdio: "ignore"
@@ -1652,14 +1763,14 @@ class DaemonLifecycle {
     this.stateDir.ensure();
     try {
       const fd = openSync(this.stateDir.lockFile, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY);
-      writeFileSync(fd, `${process.pid}
+      writeFileSync2(fd, `${process.pid}
 `);
       closeSync(fd);
       return true;
     } catch (err) {
       if (err.code === "EEXIST") {
         try {
-          const holderPid = Number.parseInt(readFileSync(this.stateDir.lockFile, "utf-8").trim(), 10);
+          const holderPid = Number.parseInt(readFileSync2(this.stateDir.lockFile, "utf-8").trim(), 10);
           if (Number.isFinite(holderPid) && !isProcessAlive(holderPid)) {
             this.log(`Stale lock file from dead process ${holderPid}, removing`);
             this.releaseLock();
@@ -1724,7 +1835,7 @@ class DaemonLifecycle {
   isDaemonProcess(pid) {
     try {
       const cmd = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf-8" }).trim();
-      return cmd.includes("daemon") && (cmd.includes("agentbridge") || cmd.includes("agent_bridge"));
+      return isAgentBridgeDaemonCommand(cmd);
     } catch {
       return false;
     }
@@ -1745,7 +1856,7 @@ function isProcessAlive(pid) {
 }
 
 // src/config-service.ts
-import { readFileSync as readFileSync2, writeFileSync as writeFileSync2, mkdirSync as mkdirSync2, existsSync as existsSync3 } from "fs";
+import { readFileSync as readFileSync3, writeFileSync as writeFileSync3, mkdirSync as mkdirSync2, existsSync as existsSync4 } from "fs";
 import { join as join2 } from "path";
 var DEFAULT_CONFIG = {
   version: "1.0",
@@ -1802,11 +1913,11 @@ class ConfigService {
     this.configPath = join2(this.configDir, CONFIG_FILE);
   }
   hasConfig() {
-    return existsSync3(this.configPath);
+    return existsSync4(this.configPath);
   }
   load() {
     try {
-      const raw = readFileSync2(this.configPath, "utf-8");
+      const raw = readFileSync3(this.configPath, "utf-8");
       return normalizeConfig(JSON.parse(raw));
     } catch {
       return null;
@@ -1817,13 +1928,13 @@ class ConfigService {
   }
   save(config) {
     this.ensureConfigDir();
-    writeFileSync2(this.configPath, JSON.stringify(config, null, 2) + `
+    writeFileSync3(this.configPath, JSON.stringify(config, null, 2) + `
 `, "utf-8");
   }
   initDefaults() {
     this.ensureConfigDir();
     const created = [];
-    if (!existsSync3(this.configPath)) {
+    if (!existsSync4(this.configPath)) {
       this.save(DEFAULT_CONFIG);
       created.push(this.configPath);
     }
@@ -1833,7 +1944,7 @@ class ConfigService {
     return this.configPath;
   }
   ensureConfigDir() {
-    if (!existsSync3(this.configDir)) {
+    if (!existsSync4(this.configDir)) {
       mkdirSync2(this.configDir, { recursive: true });
     }
   }
@@ -1843,19 +1954,6 @@ class ConfigService {
 var CLOSE_CODE_REPLACED = 4001;
 var CLOSE_CODE_EVICTED_STALE = 4002;
 var CLOSE_CODE_PROBE_IN_PROGRESS = 4003;
-
-// src/env-utils.ts
-function parsePositiveIntEnv(name, fallback, log = () => {}) {
-  const raw = process.env[name];
-  if (raw == null || raw === "")
-    return fallback;
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed <= 0 || parsed > Number.MAX_SAFE_INTEGER) {
-    log(`Invalid ${name}=${JSON.stringify(raw)} (must be a positive integer within ` + `Number.MAX_SAFE_INTEGER); falling back to ${fallback}`);
-    return fallback;
-  }
-  return parsed;
-}
 
 // src/liveness-probe.ts
 var OPEN = 1;
@@ -1885,6 +1983,242 @@ async function probeLiveness(target, options) {
   return target.lastPongAt > baseline;
 }
 
+// src/diagnostics.ts
+var PREVIEW_MAX_CHARS = 200;
+
+class DiagnosticsLog {
+  capacity;
+  events = [];
+  nextSeq = 1;
+  counters = {
+    claude_to_codex: 0,
+    codex_to_claude: 0,
+    system: 0,
+    connect: 0,
+    disconnect: 0,
+    reject: 0,
+    info: 0
+  };
+  constructor(capacity = 500) {
+    this.capacity = capacity;
+  }
+  add(kind, detail, content) {
+    const event = {
+      seq: this.nextSeq++,
+      ts: Date.now(),
+      kind,
+      detail
+    };
+    if (content !== undefined) {
+      event.size = content.length;
+      event.preview = content.length > PREVIEW_MAX_CHARS ? `${content.slice(0, PREVIEW_MAX_CHARS)}\u2026` : content;
+    }
+    this.events.push(event);
+    this.counters[kind]++;
+    if (this.events.length > this.capacity) {
+      this.events.splice(0, this.events.length - this.capacity);
+    }
+    return event;
+  }
+  list(sinceSeq = 0) {
+    if (sinceSeq <= 0)
+      return [...this.events];
+    return this.events.filter((e) => e.seq > sinceSeq);
+  }
+  get lastSeq() {
+    return this.nextSeq - 1;
+  }
+  totals() {
+    return { ...this.counters };
+  }
+}
+
+// src/dashboard-html.ts
+function renderDashboardHtml() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentBridge \u2014 Dashboard</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #181b22; --border: #2a2f3a;
+    --text: #e6e9ef; --muted: #8b93a3; --accent: #6ea8fe;
+    --ok: #3fb87f; --warn: #e0a93e; --bad: #e06c5e;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 20px;
+           border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--bg); }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .pill { padding: 2px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); }
+  .pill.ok   { color: var(--ok);   border-color: var(--ok); }
+  .pill.warn { color: var(--warn); border-color: var(--warn); }
+  .pill.bad  { color: var(--bad);  border-color: var(--bad); }
+  main { padding: 16px 20px; max-width: 1100px; margin: 0 auto; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .card h2 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .kv { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; }
+  .kv .k { color: var(--muted); }
+  .kv .v { font-variant-numeric: tabular-nums; text-align: right; word-break: break-all; }
+  section.events { margin-top: 18px; }
+  section.events h2 { font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 6px 8px; border-top: 1px solid var(--border); vertical-align: top; }
+  td.ts { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; width: 90px; }
+  td.kind { white-space: nowrap; width: 130px; }
+  .badge { font-size: 11px; padding: 1px 8px; border-radius: 6px; border: 1px solid var(--border); color: var(--muted); }
+  .badge.claude_to_codex { color: #b18cf0; border-color: #b18cf0; }
+  .badge.codex_to_claude { color: var(--accent); border-color: var(--accent); }
+  .badge.reject { color: var(--bad); border-color: var(--bad); }
+  .badge.connect { color: var(--ok); border-color: var(--ok); }
+  .badge.disconnect { color: var(--warn); border-color: var(--warn); }
+  .preview { color: var(--muted); white-space: pre-wrap; word-break: break-word; margin-top: 2px; font-size: 12px; }
+  #error { display: none; margin: 12px 0; padding: 10px 14px; border: 1px solid var(--bad);
+           border-radius: 8px; color: var(--bad); }
+  footer { color: var(--muted); font-size: 12px; padding: 14px 20px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>AgentBridge</h1>
+  <span id="pill-claude" class="pill bad">Claude: \u2026</span>
+  <span id="pill-codex" class="pill bad">Codex TUI: \u2026</span>
+  <span id="pill-bridge" class="pill bad">Bridge: \u2026</span>
+</header>
+<main>
+  <div id="error"></div>
+  <div class="grid">
+    <div class="card"><h2>Daemon</h2><div id="card-daemon"></div></div>
+    <div class="card"><h2>Claude frontend</h2><div id="card-claude"></div></div>
+    <div class="card"><h2>Codex</h2><div id="card-codex"></div></div>
+    <div class="card"><h2>Traffic totals</h2><div id="card-totals"></div></div>
+  </div>
+  <section class="events">
+    <h2>Events (newest first)</h2>
+    <table><tbody id="events"></tbody></table>
+  </section>
+</main>
+<footer>Read-only diagnostics. Auto-refreshes every 2s.</footer>
+<script>
+(function () {
+  var token = new URLSearchParams(location.search).get("token") || "";
+  var lastSeq = 0;
+  var rows = [];
+  var MAX_ROWS = 200;
+
+  function esc(s) {
+    return String(s).replace(/[&<>"]/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
+    });
+  }
+  function kv(k, v) {
+    return '<div class="kv"><span class="k">' + esc(k) + '</span><span class="v">' + esc(v) + "</span></div>";
+  }
+  function pill(id, ok, text) {
+    var el = document.getElementById(id);
+    el.className = "pill " + (ok ? "ok" : "bad");
+    el.textContent = text;
+  }
+  function fmtUptime(ms) {
+    var s = Math.floor(ms / 1000);
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+    return h + "h " + m + "m " + (s % 60) + "s";
+  }
+  function fmtTime(ts) {
+    return new Date(ts).toLocaleTimeString("en-GB");
+  }
+  function showError(msg) {
+    var el = document.getElementById("error");
+    el.style.display = msg ? "block" : "none";
+    el.textContent = msg || "";
+  }
+
+  function renderState(s) {
+    pill("pill-claude", s.claude.attached, "Claude: " + (s.claude.attached ? "attached" : "offline"));
+    pill("pill-codex", s.status.tuiConnected, "Codex TUI: " + (s.status.tuiConnected ? "connected" : "offline"));
+    pill("pill-bridge", s.status.bridgeReady, "Bridge: " + (s.status.bridgeReady ? "ready" : "not ready"));
+
+    document.getElementById("card-daemon").innerHTML =
+      kv("pid", s.status.pid) +
+      kv("uptime", fmtUptime(s.uptimeMs)) +
+      kv("control port", s.controlPort) +
+      kv("proxy", s.status.proxyUrl) +
+      kv("app-server", s.status.appServerUrl) +
+      kv("filter mode", s.filterMode);
+
+    document.getElementById("card-claude").innerHTML = s.claude.attached
+      ? kv("client", "#" + s.claude.clientId) +
+        kv("attached at", fmtTime(s.claude.attachedAt)) +
+        kv("last pong", fmtTime(s.claude.lastPongAt)) +
+        kv("buffered for Claude", s.status.queuedMessageCount)
+      : kv("state", "no frontend attached") + kv("buffered for Claude", s.status.queuedMessageCount);
+
+    document.getElementById("card-codex").innerHTML =
+      kv("thread", s.status.threadId || "\u2014") +
+      kv("turn in progress", s.codex.turnInProgress ? "yes" : "no") +
+      kv("TUI connected", s.status.tuiConnected ? "yes" : "no") +
+      kv("app-server up", s.codex.appServerUp ? "yes" : "no");
+
+    var t = s.totals;
+    document.getElementById("card-totals").innerHTML =
+      kv("Claude \u2192 Codex", t.claude_to_codex) +
+      kv("Codex \u2192 Claude", t.codex_to_claude) +
+      kv("system notices", t.system) +
+      kv("rejections", t.reject) +
+      kv("connects / disconnects", t.connect + " / " + t.disconnect);
+  }
+
+  function renderEvents(events) {
+    if (!events.length) return;
+    for (var i = 0; i < events.length; i++) {
+      var e = events[i];
+      lastSeq = Math.max(lastSeq, e.seq);
+      var html =
+        '<tr><td class="ts">' + fmtTime(e.ts) + "</td>" +
+        '<td class="kind"><span class="badge ' + esc(e.kind) + '">' + esc(e.kind) + "</span></td>" +
+        "<td>" + esc(e.detail) +
+        (e.preview ? '<div class="preview">' + esc(e.preview) + "</div>" : "") +
+        (e.size != null ? ' <span class="badge">' + e.size + " chars</span>" : "") +
+        "</td></tr>";
+      rows.unshift(html);
+    }
+    rows = rows.slice(0, MAX_ROWS);
+    document.getElementById("events").innerHTML = rows.join("");
+  }
+
+  function tick() {
+    Promise.all([
+      fetch("/api/state?token=" + encodeURIComponent(token)).then(function (r) {
+        if (!r.ok) throw new Error("state: HTTP " + r.status);
+        return r.json();
+      }),
+      fetch("/api/events?since=" + lastSeq + "&token=" + encodeURIComponent(token)).then(function (r) {
+        if (!r.ok) throw new Error("events: HTTP " + r.status);
+        return r.json();
+      }),
+    ])
+      .then(function (res) {
+        showError("");
+        renderState(res[0]);
+        renderEvents(res[1].events);
+      })
+      .catch(function (err) {
+        showError("Dashboard polling failed (" + err.message + "). Is the daemon running? Open via: agentbridge dashboard");
+      });
+  }
+
+  tick();
+  setInterval(tick, 2000);
+})();
+</script>
+</body>
+</html>`;
+}
+
 // src/daemon.ts
 var stateDir = new StateDirResolver;
 stateDir.ensure();
@@ -1895,13 +2229,17 @@ var CODEX_PROXY_PORT = parseInt(process.env.CODEX_PROXY_PORT ?? String(config.co
 var CONTROL_PORT = parseInt(process.env.AGENTBRIDGE_CONTROL_PORT ?? "4502", 10);
 var TUI_DISCONNECT_GRACE_MS = parseInt(process.env.TUI_DISCONNECT_GRACE_MS ?? "2500", 10);
 var CLAUDE_DISCONNECT_GRACE_MS = 5000;
-var MAX_BUFFERED_MESSAGES = parseInt(process.env.AGENTBRIDGE_MAX_BUFFERED_MESSAGES ?? "100", 10);
+var MAX_BUFFERED_MESSAGES = parsePositiveIntEnv("AGENTBRIDGE_MAX_BUFFERED_MESSAGES", 100, log);
+var MAX_CONTROL_MESSAGE_BYTES = parsePositiveIntEnv("AGENTBRIDGE_MAX_CONTROL_MESSAGE_BYTES", 1048576, log);
 var FILTER_MODE = process.env.AGENTBRIDGE_FILTER_MODE === "full" ? "full" : "filtered";
 var IDLE_SHUTDOWN_MS = parseInt(process.env.AGENTBRIDGE_IDLE_SHUTDOWN_MS ?? String(config.idleShutdownSeconds * 1000), 10);
 var ATTENTION_WINDOW_MS = parseInt(process.env.AGENTBRIDGE_ATTENTION_WINDOW_MS ?? String(config.turnCoordination.attentionWindowSeconds * 1000), 10);
+var AUTH_TOKEN = process.env[AGENTBRIDGE_AUTH_TOKEN_ENV] ?? ensureAuthToken(stateDir);
 var daemonLifecycle = new DaemonLifecycle({ stateDir, controlPort: CONTROL_PORT, log });
-var codex = new CodexAdapter(CODEX_APP_PORT, CODEX_PROXY_PORT, stateDir.logFile);
-var attachCmd = `codex --enable tui_app_server --remote ${codex.proxyUrl}`;
+var codex = new CodexAdapter(CODEX_APP_PORT, CODEX_PROXY_PORT, stateDir.logFile, AUTH_TOKEN);
+var attachCmd = "agentbridge codex";
+var DAEMON_STARTED_AT = Date.now();
+var diagnostics = new DiagnosticsLog(parsePositiveIntEnv("AGENTBRIDGE_DIAGNOSTICS_CAPACITY", 500, log));
 var controlServer = null;
 var attachedClaude = null;
 var nextControlClientId = 0;
@@ -1918,6 +2256,7 @@ var claudeOnlineNoticeSent = false;
 var claudeOfflineNoticeShown = false;
 var codexCollaborationKickoffSent = false;
 var lastAttachStatusSentTs = 0;
+var claudeAttachedAt = 0;
 var ATTACH_STATUS_COOLDOWN_MS = 30000;
 var LIVENESS_PROBE_TIMEOUT_MS = parsePositiveIntEnv("AGENTBRIDGE_LIVENESS_PROBE_TIMEOUT_MS", 3000, log);
 var LIVENESS_PROBE_POLL_MS = 50;
@@ -1937,6 +2276,7 @@ var tuiConnectionState = new TuiConnectionState({
 var statusBuffer = new StatusBuffer((summary) => emitToClaude(summary));
 codex.on("turnStarted", () => {
   log("Codex turn started");
+  diagnostics.add("info", "Codex turn started");
   emitToClaude(systemMessage("system_turn_started", "\u23F3 Codex is working on the current task. Wait for completion before sending a reply."));
 });
 codex.on("agentMessage", (msg) => {
@@ -1945,6 +2285,7 @@ codex.on("agentMessage", (msg) => {
   const result = classifyMessage(msg.content, FILTER_MODE);
   if (replyRequired) {
     log(`Codex \u2192 Claude [${result.marker}/force-forward-reply-required] (${msg.content.length} chars)`);
+    diagnostics.add("codex_to_claude", `Codex \u2192 Claude [${result.marker}/forced: reply required]`, msg.content);
     replyReceivedDuringTurn = true;
     if (statusBuffer.size > 0) {
       statusBuffer.flush("reply-required message arrived");
@@ -1954,10 +2295,12 @@ codex.on("agentMessage", (msg) => {
   }
   if (inAttentionWindow && result.marker === "status") {
     log(`Codex \u2192 Claude [${result.marker}/buffer-attention] (${msg.content.length} chars)`);
+    diagnostics.add("codex_to_claude", `Codex \u2192 Claude [${result.marker}/buffered: attention window]`, msg.content);
     statusBuffer.add(msg);
     return;
   }
   log(`Codex \u2192 Claude [${result.marker}/${result.action}] (${msg.content.length} chars)`);
+  diagnostics.add("codex_to_claude", `Codex \u2192 Claude [${result.marker}/${result.action}]`, msg.content);
   switch (result.action) {
     case "forward":
       if (result.marker === "important" && statusBuffer.size > 0) {
@@ -1977,6 +2320,7 @@ codex.on("agentMessage", (msg) => {
 });
 codex.on("turnCompleted", () => {
   log("Codex turn completed");
+  diagnostics.add("info", "Codex turn completed");
   statusBuffer.flush("turn completed");
   if (replyRequired && !replyReceivedDuringTurn) {
     log("\u26A0\uFE0F Reply was required but Codex did not send any agentMessage");
@@ -2003,11 +2347,13 @@ codex.on("tuiConnected", (connId) => {
   tuiConnectionState.handleTuiConnected(connId);
   cancelIdleShutdown();
   log(`Codex TUI connected (conn #${connId})`);
+  diagnostics.add("connect", `Codex TUI connected (conn #${connId})`);
   broadcastStatus();
 });
 codex.on("tuiDisconnected", (connId) => {
   tuiConnectionState.handleTuiDisconnected(connId);
   log(`Codex TUI disconnected (conn #${connId})`);
+  diagnostics.add("disconnect", `Codex TUI disconnected (conn #${connId})`);
   broadcastStatus();
   scheduleIdleShutdown();
 });
@@ -2016,6 +2362,7 @@ codex.on("error", (err) => {
 });
 codex.on("exit", (code) => {
   log(`Codex process exited (code ${code})`);
+  diagnostics.add("disconnect", `Codex app-server exited (code ${code ?? "unknown"})`);
   codexBootstrapped = false;
   statusBuffer.flush("codex exited");
   tuiConnectionState.handleCodexExit();
@@ -2037,8 +2384,36 @@ function startControlServer() {
       if (url.pathname === "/readyz") {
         return Response.json(currentStatus(), { status: codexBootstrapped ? 200 : 503 });
       }
-      if (url.pathname === "/ws" && server.upgrade(req, { data: { clientId: 0, attached: false, lastPongAt: Date.now() } })) {
-        return;
+      if (url.pathname === "/ws") {
+        if (!requestHasValidAuthToken(req, AUTH_TOKEN)) {
+          log(`Rejected unauthenticated frontend WebSocket request: ${req.method} ${url.pathname}`);
+          diagnostics.add("reject", "Unauthenticated frontend WebSocket request");
+          return new Response("Unauthorized", { status: 401 });
+        }
+        if (server.upgrade(req, { data: { clientId: 0, attached: false, lastPongAt: Date.now() } })) {
+          return;
+        }
+        return new Response("WebSocket upgrade failed", { status: 400 });
+      }
+      if (url.pathname === "/" || url.pathname.startsWith("/api/")) {
+        if (!requestHasValidAuthToken(req, AUTH_TOKEN)) {
+          log(`Rejected unauthenticated dashboard request: ${req.method} ${url.pathname}`);
+          return new Response("Unauthorized. Open the dashboard with a valid token: agentbridge dashboard", { status: 401 });
+        }
+        if (url.pathname === "/") {
+          return new Response(renderDashboardHtml(), {
+            headers: { "content-type": "text/html; charset=utf-8" }
+          });
+        }
+        if (url.pathname === "/api/state") {
+          return Response.json(dashboardState());
+        }
+        if (url.pathname === "/api/events") {
+          const since = parseInt(url.searchParams.get("since") ?? "0", 10);
+          const events = diagnostics.list(Number.isFinite(since) ? since : 0);
+          return Response.json({ events, lastSeq: diagnostics.lastSeq });
+        }
+        return new Response("Not found", { status: 404 });
       }
       return new Response("AgentBridge daemon");
     },
@@ -2069,6 +2444,11 @@ function handleControlMessage(ws, raw) {
   let message;
   try {
     const text = typeof raw === "string" ? raw : raw.toString();
+    if (Buffer.byteLength(text, "utf-8") > MAX_CONTROL_MESSAGE_BYTES) {
+      log(`Rejected oversized control message from #${ws.data.clientId} (${Buffer.byteLength(text, "utf-8")} bytes > ${MAX_CONTROL_MESSAGE_BYTES})`);
+      ws.close(1009, "control message too large");
+      return;
+    }
     message = JSON.parse(text);
   } catch (e) {
     log(`Failed to parse control message: ${e.message}`);
@@ -2087,6 +2467,15 @@ function handleControlMessage(ws, raw) {
       sendStatus(ws);
       return;
     case "claude_to_codex": {
+      if (attachedClaude !== ws || !ws.data.attached) {
+        sendProtocolMessage(ws, {
+          type: "claude_to_codex_result",
+          requestId: message.requestId,
+          success: false,
+          error: "Claude frontend is not attached."
+        });
+        return;
+      }
       if (message.message.source !== "claude") {
         sendProtocolMessage(ws, {
           type: "claude_to_codex_result",
@@ -2106,20 +2495,19 @@ function handleControlMessage(ws, raw) {
         return;
       }
       const requireReply = !!message.requireReply;
-      let contentWithReminder = message.message.content + `
-
-` + BRIDGE_CONTRACT_REMINDER;
+      let contentToInject = message.message.content;
       if (requireReply) {
-        contentWithReminder += REPLY_REQUIRED_INSTRUCTION;
+        contentToInject += REPLY_REQUIRED_INSTRUCTION;
         replyRequired = true;
         replyReceivedDuringTurn = false;
         log(`Reply required flag set for this message`);
       }
       log(`Forwarding Claude \u2192 Codex (${message.message.content.length} chars, requireReply=${requireReply})`);
-      const injected = codex.injectMessage(contentWithReminder);
+      const injected = codex.injectMessage(contentToInject);
       if (!injected) {
         const reason = codex.turnInProgress ? "Codex is busy executing a turn. Wait for it to finish before sending another message." : "Injection failed: no active thread or WebSocket not connected.";
         log(`Injection rejected: ${reason}`);
+        diagnostics.add("reject", `Claude \u2192 Codex injection rejected: ${reason}`);
         sendProtocolMessage(ws, {
           type: "claude_to_codex_result",
           requestId: message.requestId,
@@ -2128,6 +2516,7 @@ function handleControlMessage(ws, raw) {
         });
         return;
       }
+      diagnostics.add("claude_to_codex", `Claude \u2192 Codex${requireReply ? " (reply required)" : ""}`, message.message.content);
       clearAttentionWindow();
       sendProtocolMessage(ws, {
         type: "claude_to_codex_result",
@@ -2177,8 +2566,10 @@ async function attachClaude(ws) {
   clearPendingClaudeDisconnect("Claude frontend attached");
   attachedClaude = ws;
   ws.data.attached = true;
+  claudeAttachedAt = Date.now();
   cancelIdleShutdown();
   log(`Claude frontend attached (#${ws.data.clientId})`);
+  diagnostics.add("connect", `Claude frontend attached (#${ws.data.clientId})`);
   statusBuffer.flush("claude reconnected");
   sendStatus(ws);
   const now = Date.now();
@@ -2203,6 +2594,7 @@ function detachClaude(ws, reason) {
   attachedClaude = null;
   ws.data.attached = false;
   log(`Claude frontend detached (#${ws.data.clientId}, ${reason})`);
+  diagnostics.add("disconnect", `Claude frontend detached (#${ws.data.clientId}, ${reason})`);
   scheduleClaudeDisconnectNotification(ws.data.clientId);
   scheduleIdleShutdown();
 }
@@ -2373,6 +2765,25 @@ function currentStatus() {
     pid: process.pid
   };
 }
+function dashboardState() {
+  return {
+    status: currentStatus(),
+    uptimeMs: Date.now() - DAEMON_STARTED_AT,
+    controlPort: CONTROL_PORT,
+    filterMode: FILTER_MODE,
+    claude: attachedClaude ? {
+      attached: true,
+      clientId: attachedClaude.data.clientId,
+      attachedAt: claudeAttachedAt,
+      lastPongAt: attachedClaude.data.lastPongAt
+    } : { attached: false },
+    codex: {
+      turnInProgress: codex.turnInProgress,
+      appServerUp: codexBootstrapped
+    },
+    totals: diagnostics.totals()
+  };
+}
 function currentWaitingMessage() {
   return `\u23F3 Waiting for Codex TUI to connect. Run in another terminal:
 ${attachCmd}`;
@@ -2382,13 +2793,11 @@ function currentReadyMessage() {
 }
 function notifyCodexClaudeOnline() {
   const message = !codexCollaborationKickoffSent ? [
-    "\uD83E\uDD1D Claude Code has connected via AgentBridge.",
-    "You are now in a multi-agent collaboration session.",
-    "When you receive a complex task, propose a division of labor to Claude.",
-    "Claude can send you messages \u2014 they will appear as injected user messages.",
-    "Respond naturally and Claude will receive your output via AgentBridge."
+    "Claude Code has connected via AgentBridge.",
+    "Messages from Claude will appear as user messages.",
+    "Respond normally; AgentBridge forwards your output back to Claude."
   ].join(`
-`) : "\u2705 AgentBridge connected to Claude Code.";
+`) : "AgentBridge connected to Claude Code.";
   const delivered = codex.injectMessage(message);
   if (!delivered) {
     log("Deferred Claude-online notice to Codex \u2014 will retry after current turn completes");
@@ -2403,6 +2812,7 @@ function shouldNotifyCodexClaudeOnline() {
   return !claudeOnlineNoticeSent || claudeOfflineNoticeShown;
 }
 function systemMessage(idPrefix, content) {
+  diagnostics.add("system", idPrefix, content);
   return {
     id: `${idPrefix}_${++nextSystemMessageId}`,
     source: "codex",

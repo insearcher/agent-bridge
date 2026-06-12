@@ -3,7 +3,12 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "no
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { StateDirResolver } from "../state-dir";
-import { DaemonLifecycle, isProcessAlive } from "../daemon-lifecycle";
+import {
+  DaemonLifecycle,
+  isAgentBridgeDaemonCommand,
+  isProcessAlive,
+  resolveDefaultDaemonEntry,
+} from "../daemon-lifecycle";
 
 describe("DaemonLifecycle", () => {
   let tempDir: string;
@@ -34,6 +39,19 @@ describe("DaemonLifecycle", () => {
     expect(lc.healthUrl).toBe("http://127.0.0.1:5555/healthz");
     expect(lc.readyUrl).toBe("http://127.0.0.1:5555/readyz");
     expect(lc.controlWsUrl).toBe("ws://127.0.0.1:5555/ws");
+  });
+
+  test("default daemon entry matches source, CLI bundle, and plugin bundle layouts", () => {
+    expect(resolveDefaultDaemonEntry("/repo/src/daemon-lifecycle.ts")).toBe("./daemon.ts");
+    expect(resolveDefaultDaemonEntry("/repo/dist/cli.js")).toBe("../plugins/agentbridge/server/daemon.js");
+    expect(resolveDefaultDaemonEntry("/repo/plugins/agentbridge/server/bridge-server.js")).toBe("./daemon.js");
+  });
+
+  test("daemon process predicate accepts package, source checkout, and legacy spellings", () => {
+    expect(isAgentBridgeDaemonCommand("bun run /pkg/plugins/agentbridge/server/daemon.js")).toBe(true);
+    expect(isAgentBridgeDaemonCommand("bun run /repo/agent-bridge/src/daemon.ts")).toBe(true);
+    expect(isAgentBridgeDaemonCommand("bun run /repo/agent_bridge/src/daemon.ts")).toBe(true);
+    expect(isAgentBridgeDaemonCommand("bun run /repo/agent-bridge/src/bridge.ts")).toBe(false);
   });
 
   test("readPid returns null when no pid file", () => {

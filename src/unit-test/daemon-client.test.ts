@@ -12,6 +12,7 @@ let server: ReturnType<typeof Bun.serve> | null = null;
 let serverPort = 0;
 let client: DaemonClient;
 let serverSockets: Set<any>;
+let lastRequestUrl: string | null = null;
 
 // Shared message handler — tests can replace this to intercept server-side messages
 let onServerMessage: (ws: any, raw: string | Buffer) => void = () => {};
@@ -21,6 +22,7 @@ function startServer() {
   const srv = Bun.serve({
     port: 0,
     fetch(req, s) {
+      lastRequestUrl = req.url;
       if (s.upgrade(req)) return undefined;
       return new Response("ok");
     },
@@ -56,6 +58,7 @@ function sendToClient(data: Record<string, unknown>) {
 describe("DaemonClient", () => {
   beforeEach(() => {
     onServerMessage = () => {};
+    lastRequestUrl = null;
     startServer();
     client = new DaemonClient(`ws://127.0.0.1:${serverPort}/ws`);
   });
@@ -68,6 +71,16 @@ describe("DaemonClient", () => {
   test("connect() succeeds against a live server", async () => {
     await client.connect();
     // No error thrown = success
+  });
+
+  test("connect() appends auth token query when configured", async () => {
+    const authedClient = new DaemonClient(`ws://127.0.0.1:${serverPort}/ws`, "token-123");
+    try {
+      await authedClient.connect();
+      expect(lastRequestUrl).toBe(`http://127.0.0.1:${serverPort}/ws?token=token-123`);
+    } finally {
+      await authedClient.disconnect();
+    }
   });
 
   test("connect() rejects when server is not reachable", async () => {

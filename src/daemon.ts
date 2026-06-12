@@ -4,7 +4,6 @@ import { appendFileSync } from "node:fs";
 import type { ServerWebSocket } from "bun";
 import { CodexAdapter } from "./codex-adapter";
 import {
-  BRIDGE_CONTRACT_REMINDER,
   REPLY_REQUIRED_INSTRUCTION,
   StatusBuffer,
   classifyMessage,
@@ -20,9 +19,16 @@ import {
   CLOSE_CODE_PROBE_IN_PROGRESS,
 } from "./control-protocol";
 import { parsePositiveIntEnv } from "./env-utils";
+import {
+  AGENTBRIDGE_AUTH_TOKEN_ENV,
+  ensureAuthToken,
+  requestHasValidAuthToken,
+} from "./bridge-auth";
 import type { ControlClientMessage, ControlServerMessage, DaemonStatus } from "./control-protocol";
 import type { BridgeMessage } from "./types";
 import { probeLiveness as probeLivenessImpl } from "./liveness-probe";
+import { DiagnosticsLog } from "./diagnostics";
+import { renderDashboardHtml } from "./dashboard-html";
 
 interface ControlSocketData {
   clientId: number;
@@ -40,16 +46,23 @@ const CODEX_PROXY_PORT = parseInt(process.env.CODEX_PROXY_PORT ?? String(config.
 const CONTROL_PORT = parseInt(process.env.AGENTBRIDGE_CONTROL_PORT ?? "4502", 10);
 const TUI_DISCONNECT_GRACE_MS = parseInt(process.env.TUI_DISCONNECT_GRACE_MS ?? "2500", 10);
 const CLAUDE_DISCONNECT_GRACE_MS = 5_000;
-const MAX_BUFFERED_MESSAGES = parseInt(process.env.AGENTBRIDGE_MAX_BUFFERED_MESSAGES ?? "100", 10);
+const MAX_BUFFERED_MESSAGES = parsePositiveIntEnv("AGENTBRIDGE_MAX_BUFFERED_MESSAGES", 100, log);
+const MAX_CONTROL_MESSAGE_BYTES = parsePositiveIntEnv("AGENTBRIDGE_MAX_CONTROL_MESSAGE_BYTES", 1_048_576, log);
 const FILTER_MODE: FilterMode =
   (process.env.AGENTBRIDGE_FILTER_MODE as FilterMode) === "full" ? "full" : "filtered";
 const IDLE_SHUTDOWN_MS = parseInt(process.env.AGENTBRIDGE_IDLE_SHUTDOWN_MS ?? String(config.idleShutdownSeconds * 1000), 10);
 const ATTENTION_WINDOW_MS = parseInt(process.env.AGENTBRIDGE_ATTENTION_WINDOW_MS ?? String(config.turnCoordination.attentionWindowSeconds * 1000), 10);
+const AUTH_TOKEN = process.env[AGENTBRIDGE_AUTH_TOKEN_ENV] ?? ensureAuthToken(stateDir);
 
 const daemonLifecycle = new DaemonLifecycle({ stateDir, controlPort: CONTROL_PORT, log });
 
-const codex = new CodexAdapter(CODEX_APP_PORT, CODEX_PROXY_PORT, stateDir.logFile);
-const attachCmd = `codex --enable tui_app_server --remote ${codex.proxyUrl}`;
+const codex = new CodexAdapter(CODEX_APP_PORT, CODEX_PROXY_PORT, stateDir.logFile, AUTH_TOKEN);
+const attachCmd = "agentbridge codex";
+
+const DAEMON_STARTED_AT = Date.now();
+const diagnostics = new DiagnosticsLog(
+  parsePositiveIntEnv("AGENTBRIDGE_DIAGNOSTICS_CAPACITY", 500, log),
+);
 
 let controlServer: ReturnType<typeof Bun.serve> | null = null;
 let attachedClaude: ServerWebSocket<ControlSocketData> | null = null;
@@ -67,6 +80,7 @@ let claudeOnlineNoticeSent = false;
 let claudeOfflineNoticeShown = false;
 let codexCollaborationKickoffSent = false;
 let lastAttachStatusSentTs = 0;
+let claudeAttachedAt = 0;
 const ATTACH_STATUS_COOLDOWN_MS = 30_000; // Don't re-send status on rapid reattach
 
 // Liveness probe used by challenge-on-contest admission. Issue #68: OS may never
@@ -109,6 +123,7 @@ const statusBuffer = new StatusBuffer((summary) => emitToClaude(summary));
 
 codex.on("turnStarted", () => {
   log("Codex turn started");
+  diagnostics.add("info", "Codex turn started");
   emitToClaude(
     systemMessage(
       "system_turn_started",
@@ -124,6 +139,7 @@ codex.on("agentMessage", (msg: BridgeMessage) => {
   // When replyRequired is active, force-forward ALL messages regardless of marker
   if (replyRequired) {
     log(`Codex → Claude [${result.marker}/force-forward-reply-required] (${msg.content.length} chars)`);
+    diagnostics.add("codex_to_claude", `Codex → Claude [${result.marker}/forced: reply required]`, msg.content);
     replyReceivedDuringTurn = true;
     if (statusBuffer.size > 0) {
       statusBuffer.flush("reply-required message arrived");
@@ -135,11 +151,13 @@ codex.on("agentMessage", (msg: BridgeMessage) => {
   // During attention window, suppress STATUS to give Claude space to respond
   if (inAttentionWindow && result.marker === "status") {
     log(`Codex → Claude [${result.marker}/buffer-attention] (${msg.content.length} chars)`);
+    diagnostics.add("codex_to_claude", `Codex → Claude [${result.marker}/buffered: attention window]`, msg.content);
     statusBuffer.add(msg);
     return;
   }
 
   log(`Codex → Claude [${result.marker}/${result.action}] (${msg.content.length} chars)`);
+  diagnostics.add("codex_to_claude", `Codex → Claude [${result.marker}/${result.action}]`, msg.content);
   switch (result.action) {
     case "forward":
       if (result.marker === "important" && statusBuffer.size > 0) {
@@ -161,6 +179,7 @@ codex.on("agentMessage", (msg: BridgeMessage) => {
 
 codex.on("turnCompleted", () => {
   log("Codex turn completed");
+  diagnostics.add("info", "Codex turn completed");
   statusBuffer.flush("turn completed");
 
   // Check if reply was required but Codex didn't send any agentMessage
@@ -210,12 +229,14 @@ codex.on("tuiConnected", (connId: number) => {
   tuiConnectionState.handleTuiConnected(connId);
   cancelIdleShutdown();
   log(`Codex TUI connected (conn #${connId})`);
+  diagnostics.add("connect", `Codex TUI connected (conn #${connId})`);
   broadcastStatus();
 });
 
 codex.on("tuiDisconnected", (connId: number) => {
   tuiConnectionState.handleTuiDisconnected(connId);
   log(`Codex TUI disconnected (conn #${connId})`);
+  diagnostics.add("disconnect", `Codex TUI disconnected (conn #${connId})`);
   broadcastStatus();
   scheduleIdleShutdown();
 });
@@ -226,6 +247,7 @@ codex.on("error", (err: Error) => {
 
 codex.on("exit", (code: number | null) => {
   log(`Codex process exited (code ${code})`);
+  diagnostics.add("disconnect", `Codex app-server exited (code ${code ?? "unknown"})`);
   codexBootstrapped = false;
   statusBuffer.flush("codex exited");
   tuiConnectionState.handleCodexExit();
@@ -256,8 +278,44 @@ function startControlServer() {
         return Response.json(currentStatus(), { status: codexBootstrapped ? 200 : 503 });
       }
 
-      if (url.pathname === "/ws" && server.upgrade(req, { data: { clientId: 0, attached: false, lastPongAt: Date.now() } })) {
-        return undefined;
+      if (url.pathname === "/ws") {
+        if (!requestHasValidAuthToken(req, AUTH_TOKEN)) {
+          log(`Rejected unauthenticated frontend WebSocket request: ${req.method} ${url.pathname}`);
+          diagnostics.add("reject", "Unauthenticated frontend WebSocket request");
+          return new Response("Unauthorized", { status: 401 });
+        }
+        if (server.upgrade(req, { data: { clientId: 0, attached: false, lastPongAt: Date.now() } })) {
+          return undefined;
+        }
+        return new Response("WebSocket upgrade failed", { status: 400 });
+      }
+
+      if (url.pathname === "/" || url.pathname.startsWith("/api/")) {
+        if (!requestHasValidAuthToken(req, AUTH_TOKEN)) {
+          log(`Rejected unauthenticated dashboard request: ${req.method} ${url.pathname}`);
+          return new Response(
+            "Unauthorized. Open the dashboard with a valid token: agentbridge dashboard",
+            { status: 401 },
+          );
+        }
+
+        if (url.pathname === "/") {
+          return new Response(renderDashboardHtml(), {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        }
+
+        if (url.pathname === "/api/state") {
+          return Response.json(dashboardState());
+        }
+
+        if (url.pathname === "/api/events") {
+          const since = parseInt(url.searchParams.get("since") ?? "0", 10);
+          const events = diagnostics.list(Number.isFinite(since) ? since : 0);
+          return Response.json({ events, lastSeq: diagnostics.lastSeq });
+        }
+
+        return new Response("Not found", { status: 404 });
       }
 
       return new Response("AgentBridge daemon");
@@ -290,6 +348,13 @@ function handleControlMessage(ws: ServerWebSocket<ControlSocketData>, raw: strin
   let message: ControlClientMessage;
   try {
     const text = typeof raw === "string" ? raw : raw.toString();
+    if (Buffer.byteLength(text, "utf-8") > MAX_CONTROL_MESSAGE_BYTES) {
+      log(
+        `Rejected oversized control message from #${ws.data.clientId} (${Buffer.byteLength(text, "utf-8")} bytes > ${MAX_CONTROL_MESSAGE_BYTES})`,
+      );
+      ws.close(1009, "control message too large");
+      return;
+    }
     message = JSON.parse(text);
   } catch (e: any) {
     log(`Failed to parse control message: ${e.message}`);
@@ -309,6 +374,16 @@ function handleControlMessage(ws: ServerWebSocket<ControlSocketData>, raw: strin
       sendStatus(ws);
       return;
     case "claude_to_codex": {
+      if (attachedClaude !== ws || !ws.data.attached) {
+        sendProtocolMessage(ws, {
+          type: "claude_to_codex_result",
+          requestId: message.requestId,
+          success: false,
+          error: "Claude frontend is not attached.",
+        });
+        return;
+      }
+
       if (message.message.source !== "claude") {
         sendProtocolMessage(ws, {
           type: "claude_to_codex_result",
@@ -330,20 +405,21 @@ function handleControlMessage(ws: ServerWebSocket<ControlSocketData>, raw: strin
       }
 
       const requireReply = !!message.requireReply;
-      let contentWithReminder = message.message.content + "\n\n" + BRIDGE_CONTRACT_REMINDER;
+      let contentToInject = message.message.content;
       if (requireReply) {
-        contentWithReminder += REPLY_REQUIRED_INSTRUCTION;
+        contentToInject += REPLY_REQUIRED_INSTRUCTION;
         replyRequired = true;
         replyReceivedDuringTurn = false;
         log(`Reply required flag set for this message`);
       }
       log(`Forwarding Claude → Codex (${message.message.content.length} chars, requireReply=${requireReply})`);
-      const injected = codex.injectMessage(contentWithReminder);
+      const injected = codex.injectMessage(contentToInject);
       if (!injected) {
         const reason = codex.turnInProgress
           ? "Codex is busy executing a turn. Wait for it to finish before sending another message."
           : "Injection failed: no active thread or WebSocket not connected.";
         log(`Injection rejected: ${reason}`);
+        diagnostics.add("reject", `Claude → Codex injection rejected: ${reason}`);
         sendProtocolMessage(ws, {
           type: "claude_to_codex_result",
           requestId: message.requestId,
@@ -352,6 +428,11 @@ function handleControlMessage(ws: ServerWebSocket<ControlSocketData>, raw: strin
         });
         return;
       }
+      diagnostics.add(
+        "claude_to_codex",
+        `Claude → Codex${requireReply ? " (reply required)" : ""}`,
+        message.message.content,
+      );
       clearAttentionWindow(); // Claude successfully replied, end attention window
       sendProtocolMessage(ws, {
         type: "claude_to_codex_result",
@@ -428,8 +509,10 @@ async function attachClaude(ws: ServerWebSocket<ControlSocketData>) {
   clearPendingClaudeDisconnect("Claude frontend attached");
   attachedClaude = ws;
   ws.data.attached = true;
+  claudeAttachedAt = Date.now();
   cancelIdleShutdown();
   log(`Claude frontend attached (#${ws.data.clientId})`);
+  diagnostics.add("connect", `Claude frontend attached (#${ws.data.clientId})`);
 
   statusBuffer.flush("claude reconnected");
   sendStatus(ws);
@@ -461,6 +544,7 @@ function detachClaude(ws: ServerWebSocket<ControlSocketData>, reason: string) {
   attachedClaude = null;
   ws.data.attached = false;
   log(`Claude frontend detached (#${ws.data.clientId}, ${reason})`);
+  diagnostics.add("disconnect", `Claude frontend detached (#${ws.data.clientId}, ${reason})`);
 
   scheduleClaudeDisconnectNotification(ws.data.clientId);
 
@@ -676,6 +760,28 @@ function currentStatus(): DaemonStatus {
   };
 }
 
+function dashboardState() {
+  return {
+    status: currentStatus(),
+    uptimeMs: Date.now() - DAEMON_STARTED_AT,
+    controlPort: CONTROL_PORT,
+    filterMode: FILTER_MODE,
+    claude: attachedClaude
+      ? {
+          attached: true,
+          clientId: attachedClaude.data.clientId,
+          attachedAt: claudeAttachedAt,
+          lastPongAt: attachedClaude.data.lastPongAt,
+        }
+      : { attached: false },
+    codex: {
+      turnInProgress: codex.turnInProgress,
+      appServerUp: codexBootstrapped,
+    },
+    totals: diagnostics.totals(),
+  };
+}
+
 function currentWaitingMessage() {
   return `⏳ Waiting for Codex TUI to connect. Run in another terminal:\n${attachCmd}`;
 }
@@ -687,13 +793,11 @@ function currentReadyMessage() {
 function notifyCodexClaudeOnline(): boolean {
   const message = !codexCollaborationKickoffSent
     ? [
-        "🤝 Claude Code has connected via AgentBridge.",
-        "You are now in a multi-agent collaboration session.",
-        "When you receive a complex task, propose a division of labor to Claude.",
-        "Claude can send you messages — they will appear as injected user messages.",
-        "Respond naturally and Claude will receive your output via AgentBridge.",
+        "Claude Code has connected via AgentBridge.",
+        "Messages from Claude will appear as user messages.",
+        "Respond normally; AgentBridge forwards your output back to Claude.",
       ].join("\n")
-    : "✅ AgentBridge connected to Claude Code.";
+    : "AgentBridge connected to Claude Code.";
 
   const delivered = codex.injectMessage(message);
   if (!delivered) {
@@ -712,6 +816,7 @@ function shouldNotifyCodexClaudeOnline() {
 }
 
 function systemMessage(idPrefix: string, content: string): BridgeMessage {
+  diagnostics.add("system", idPrefix, content);
   return {
     id: `${idPrefix}_${++nextSystemMessageId}`,
     source: "codex",

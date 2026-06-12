@@ -54,6 +54,10 @@ export class StateDirResolver {
     return join(this.stateDir, "status.json");
   }
 
+  get authTokenFile(): string {
+    return join(this.stateDir, "auth-token");
+  }
+
   get portsFile(): string {
     return join(this.stateDir, "ports.json");
   }
